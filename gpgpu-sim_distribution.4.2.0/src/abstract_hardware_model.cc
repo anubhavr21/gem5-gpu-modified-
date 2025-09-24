@@ -181,7 +181,12 @@ void gpgpu_functional_sim_config::ptx_set_tex_cache_linesize(
 gpgpu_t::gpgpu_t(const gpgpu_functional_sim_config &config, gpgpu_context *ctx)
     : m_function_model_config(config) {
   gpgpu_ctx = ctx;
-  m_global_mem = new memory_space_impl<8192>("global", 64 * 1024);
+  m_gem5CudaGPU = gpgpu_ctx->getGem5CudaGPU();
+  if (m_gem5CudaGPU) {
+    m_global_mem = NULL;
+  } else {
+    m_global_mem = new memory_space_impl<8192>("global", 64 * 1024);
+  }
 
   m_tex_mem = new memory_space_impl<8192>("tex", 64 * 1024);
   m_surf_mem = new memory_space_impl<8192>("surf", 64 * 1024);
@@ -289,6 +294,11 @@ void warp_inst_t::generate_mem_accesses() {
         (op == TENSOR_CORE_STORE_OP)))
     return;
   if (m_warp_active_mask.count() == 0) return;  // predicated off
+  if (m_config->gpgpu_ctx->gem5IntegrationEnabled()) {
+    memory_space_t::space_type st = space.get_type();
+    if (st == global_space || st == const_space || st == local_space)
+      return;
+  }
 
   const size_t starting_queue_size = m_accessq.size();
 
@@ -414,8 +424,13 @@ void warp_inst_t::generate_mem_accesses() {
         }
       }
       assert(total_accesses > 0 && total_accesses <= m_config->warp_size);
-      cycles = total_accesses;  // shared memory conflicts modeled as larger
-                                // initiation interval
+      unsigned shared_delay = 1;
+      if (m_config->gpgpu_ctx->gem5IntegrationEnabled() &&
+          m_config->gpgpu_ctx->getGem5CudaGPU()) {
+        shared_delay = m_config->gpgpu_ctx->getGem5CudaGPU()->getSharedMemDelay();
+      }
+      cycles = total_accesses * shared_delay;
+      // shared memory conflicts modeled as larger initiation interval
       m_config->gpgpu_ctx->stats->ptx_file_line_stats_add_smem_bank_conflict(
           pc, total_accesses);
       break;

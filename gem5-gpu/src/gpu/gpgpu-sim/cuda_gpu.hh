@@ -50,6 +50,8 @@
 #include "sim/system.hh"
 #include "stream_manager.h"
 
+namespace gem5 {
+
 /**
  * A wrapper class to manage the clocking of GPGPU-Sim-side components.
  * The CudaGPU must contain one of these wrappers for each clocked component or
@@ -632,6 +634,8 @@ class GPUExitCallback : public Callback
 
     virtual void process();
 };
+
+} // namespace gem5
 
 #endif
 

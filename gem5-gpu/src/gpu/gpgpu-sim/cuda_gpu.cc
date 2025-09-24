@@ -798,4 +798,3 @@ void GPUExitCallback::process()
     gpu->gpuPrintStats(*os);
     *os << std::endl;
 }
-

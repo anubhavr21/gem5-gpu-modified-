@@ -32,54 +32,13 @@
 #include <pthread.h>
 #include <time.h>
 #include <list>
+#include <map>
+
 #include "abstract_hardware_model.h"
+#include "cpu/thread_context.hh"
+#include "sim/cur_tick.hh"
 
-// class stream_barrier {
-// public:
-//    stream_barrier() { m_pending_streams=0; }
-//    void inc() { m_pending_streams++; }
-//    void dec() { assert(m_pending_streams); m_pending_streams--; }
-//    unsigned value() const { return m_pending_streams; }
-// private:
-//    unsigned m_pending_streams;
-//};
-
-struct CUevent_st {
- public:
-  CUevent_st(bool blocking) {
-    m_uid = ++m_next_event_uid;
-    m_blocking = blocking;
-    m_updates = 0;
-    m_wallclock = 0;
-    m_gpu_tot_sim_cycle = 0;
-    m_issued = 0;
-    m_done = false;
-  }
-  void update(double cycle, time_t clk) {
-    m_updates++;
-    m_wallclock = clk;
-    m_gpu_tot_sim_cycle = cycle;
-    m_done = true;
-  }
-  // void set_done() { assert(!m_done); m_done=true; }
-  int get_uid() const { return m_uid; }
-  unsigned num_updates() const { return m_updates; }
-  bool done() const { return m_updates == m_issued; }
-  time_t clock() const { return m_wallclock; }
-  void issue() { m_issued++; }
-  unsigned int num_issued() const { return m_issued; }
-
- private:
-  int m_uid;
-  bool m_blocking;
-  bool m_done;
-  unsigned int m_updates;
-  unsigned int m_issued;
-  time_t m_wallclock;
-  double m_gpu_tot_sim_cycle;
-
-  static int m_next_event_uid;
-};
+using StreamTick = gem5::Tick;
 
 enum stream_operation_type {
   stream_no_op,
@@ -88,6 +47,7 @@ enum stream_operation_type {
   stream_memcpy_device_to_device,
   stream_memcpy_to_symbol,
   stream_memcpy_from_symbol,
+  stream_memset,
   stream_kernel_launch,
   stream_event,
   stream_wait_event
@@ -96,14 +56,13 @@ enum stream_operation_type {
 class stream_operation {
  public:
   stream_operation() {
-    m_kernel = NULL;
-    m_type = stream_no_op;
-    m_stream = NULL;
+    init_defaults();
     m_done = true;
   }
+
   stream_operation(const void *src, const char *symbol, size_t count,
                    size_t offset, struct CUstream_st *stream) {
-    m_kernel = NULL;
+    init_defaults();
     m_stream = stream;
     m_type = stream_memcpy_to_symbol;
     m_host_address_src = src;
@@ -112,9 +71,10 @@ class stream_operation {
     m_offset = offset;
     m_done = false;
   }
+
   stream_operation(const char *symbol, void *dst, size_t count, size_t offset,
                    struct CUstream_st *stream) {
-    m_kernel = NULL;
+    init_defaults();
     m_stream = stream;
     m_type = stream_memcpy_from_symbol;
     m_host_address_dst = dst;
@@ -123,91 +83,118 @@ class stream_operation {
     m_offset = offset;
     m_done = false;
   }
+
   stream_operation(kernel_info_t *kernel, bool sim_mode,
                    struct CUstream_st *stream) {
+    init_defaults();
+    m_stream = stream;
     m_type = stream_kernel_launch;
     m_kernel = kernel;
     m_sim_mode = sim_mode;
-    m_stream = stream;
     m_done = false;
   }
+
   stream_operation(struct CUevent_st *e, struct CUstream_st *stream) {
-    m_kernel = NULL;
+    init_defaults();
+    m_stream = stream;
     m_type = stream_event;
     m_event = e;
-    m_stream = stream;
     m_done = false;
   }
+
   stream_operation(struct CUstream_st *stream, class CUevent_st *e,
                    unsigned int flags) {
-    m_kernel = NULL;
+    init_defaults();
+    m_stream = stream;
     m_type = stream_wait_event;
     m_event = e;
     m_cnt = m_event->num_issued();
-    m_stream = stream;
     m_done = false;
   }
+
   stream_operation(const void *host_address_src, size_t device_address_dst,
                    size_t cnt, struct CUstream_st *stream) {
-    m_kernel = NULL;
+    init_defaults();
+    m_stream = stream;
     m_type = stream_memcpy_host_to_device;
     m_host_address_src = host_address_src;
     m_device_address_dst = device_address_dst;
-    m_host_address_dst = NULL;
-    m_device_address_src = 0;
     m_cnt = cnt;
-    m_stream = stream;
-    m_sim_mode = false;
     m_done = false;
   }
+
   stream_operation(size_t device_address_src, void *host_address_dst,
                    size_t cnt, struct CUstream_st *stream) {
-    m_kernel = NULL;
+    init_defaults();
+    m_stream = stream;
     m_type = stream_memcpy_device_to_host;
     m_device_address_src = device_address_src;
     m_host_address_dst = host_address_dst;
-    m_device_address_dst = 0;
-    m_host_address_src = NULL;
     m_cnt = cnt;
-    m_stream = stream;
-    m_sim_mode = false;
     m_done = false;
   }
+
   stream_operation(size_t device_address_src, size_t device_address_dst,
                    size_t cnt, struct CUstream_st *stream) {
-    m_kernel = NULL;
+    init_defaults();
+    m_stream = stream;
     m_type = stream_memcpy_device_to_device;
     m_device_address_src = device_address_src;
     m_device_address_dst = device_address_dst;
-    m_host_address_src = NULL;
-    m_host_address_dst = NULL;
     m_cnt = cnt;
+    m_done = false;
+  }
+
+  stream_operation(size_t device_address_dst, int value, size_t cnt,
+                   struct CUstream_st *stream) {
+    init_defaults();
     m_stream = stream;
-    m_sim_mode = false;
+    m_type = stream_memset;
+    m_device_address_dst = device_address_dst;
+    m_cnt = cnt;
+    m_write_value = value;
     m_done = false;
   }
 
   bool is_kernel() const { return m_type == stream_kernel_launch; }
-  bool is_mem() const {
-    return m_type == stream_memcpy_host_to_device ||
-           m_type == stream_memcpy_device_to_host ||
-           m_type == stream_memcpy_host_to_device;
-  }
+  bool is_mem() const;
   bool is_noop() const { return m_type == stream_no_op; }
   bool is_done() const { return m_done; }
   kernel_info_t *get_kernel() { return m_kernel; }
   bool do_operation(gpgpu_sim *gpu);
   void print(FILE *fp) const;
-  struct CUstream_st *get_stream() {
-    return m_stream;
-  }
+  struct CUstream_st *get_stream() { return m_stream; }
   void set_stream(CUstream_st *stream) { m_stream = stream; }
+  void setThreadContext(gem5::ThreadContext *ctx) { m_thread_ctx = ctx; }
+  gem5::ThreadContext *getThreadContext() const { return m_thread_ctx; }
+  void setLaunchTick(StreamTick tick) { m_launch_tick = tick; }
+  StreamTick getLaunchTick() const { return m_launch_tick; }
+  void setWriteValue(int value) { m_write_value = value; }
+  int getWriteValue() const { return m_write_value; }
 
  private:
+  void init_defaults() {
+    m_stream = nullptr;
+    m_done = false;
+    m_type = stream_no_op;
+    m_device_address_dst = 0;
+    m_device_address_src = 0;
+    m_host_address_dst = nullptr;
+    m_host_address_src = nullptr;
+    m_cnt = 0;
+    m_symbol = nullptr;
+    m_offset = 0;
+    m_sim_mode = false;
+    m_kernel = nullptr;
+    m_event = nullptr;
+    m_thread_ctx = nullptr;
+    m_launch_tick = gem5::curTick();
+    m_write_value = 0;
+  }
+
   struct CUstream_st *m_stream;
 
   bool m_done;
-
   stream_operation_type m_type;
   size_t m_device_address_dst;
   size_t m_device_address_src;
@@ -221,7 +208,53 @@ class stream_operation {
   bool m_sim_mode;
   kernel_info_t *m_kernel;
   struct CUevent_st *m_event;
+  gem5::ThreadContext *m_thread_ctx;
+  StreamTick m_launch_tick;
+  int m_write_value;
 };
+
+struct CUevent_st {
+ public:
+  CUevent_st(bool blocking)
+      : m_uid(++m_next_event_uid), m_blocking(blocking), m_done(false),
+        m_updates(0), m_issued(0), m_wallclock(0), m_gpu_tot_sim_cycle(0),
+        m_tick(0), m_needs_unblock(false) {}
+
+  void update(double cycle, time_t clk, StreamTick tick = 0) {
+    m_updates++;
+    m_wallclock = clk;
+    m_gpu_tot_sim_cycle = cycle;
+    m_done = true;
+    m_tick = tick;
+  }
+  int get_uid() const { return m_uid; }
+  unsigned num_updates() const { return m_updates; }
+  bool done() const { return m_updates == m_issued; }
+  time_t clock() const { return m_wallclock; }
+  void issue() { m_issued++; }
+  unsigned int num_issued() const { return m_issued; }
+  StreamTick tick() const { return m_tick; }
+  void setNeedsUnblock(bool unblock) { m_needs_unblock = unblock; }
+  bool needsUnblock() const { return m_needs_unblock; }
+  void reset() {
+    m_needs_unblock = false;
+    m_done = false;
+  }
+
+ private:
+  int m_uid;
+  bool m_blocking;
+  bool m_done;
+  unsigned int m_updates;
+  unsigned int m_issued;
+  time_t m_wallclock;
+  double m_gpu_tot_sim_cycle;
+  StreamTick m_tick;
+  bool m_needs_unblock;
+
+  static int m_next_event_uid;
+};
+
 struct CUstream_st {
  public:
   CUstream_st();
@@ -231,20 +264,22 @@ struct CUstream_st {
   void push(const stream_operation &op);
   void record_next_done();
   stream_operation next();
-  void cancel_front();  // front operation fails, cancle the pending status
+  void cancel_front();
   stream_operation &front() { return m_operations.front(); }
   void print(FILE *fp);
   unsigned get_uid() const { return m_uid; }
+  void setThreadContext(gem5::ThreadContext *ctx) { m_thread_ctx = ctx; }
+  gem5::ThreadContext *getThreadContext() const { return m_thread_ctx; }
 
  private:
   unsigned m_uid;
   static unsigned sm_next_stream_uid;
 
   std::list<stream_operation> m_operations;
-  bool m_pending;  // front operation has started but not yet completed
+  bool m_pending;
+  gem5::ThreadContext *m_thread_ctx;
 
-  pthread_mutex_t m_lock;  // ensure only one host or gpu manipulates stream
-                           // operation at one time
+  pthread_mutex_t m_lock;
 };
 
 class stream_manager {
@@ -262,6 +297,7 @@ class stream_manager {
   void push(stream_operation op);
   void pushCudaStreamWaitEventToAllStreams(CUevent_st *e, unsigned int flags);
   bool operation(bool *sim);
+  bool ready();
   void stop_all_running_kernels();
   unsigned size() { return m_streams.size(); };
   bool is_blocking() { return m_cuda_launch_blocking; };
@@ -280,3 +316,5 @@ class stream_manager {
 };
 
 #endif
+
+

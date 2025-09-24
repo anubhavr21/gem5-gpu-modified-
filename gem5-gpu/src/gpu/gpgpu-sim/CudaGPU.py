@@ -33,12 +33,12 @@ from m5.proxy import *
 
 class GPGPUSimComponentWrapper(ClockedObject):
     type = 'GPGPUSimComponentWrapper'
-    cxx_class = 'GPGPUSimComponentWrapper'
+    cxx_class = 'gem5::GPGPUSimComponentWrapper'
     cxx_header = "gpu/gpgpu-sim/cuda_gpu.hh"
 
 class CudaGPU(ClockedObject):
     type = 'CudaGPU'
-    cxx_class = 'CudaGPU'
+    cxx_class = 'gem5::CudaGPU'
     cxx_header = "gpu/gpgpu-sim/cuda_gpu.hh"
 
     sys = Param.System(Parent.any, "system sp will run on")

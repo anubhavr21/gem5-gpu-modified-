@@ -30,6 +30,8 @@
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
 
+#include "gpu/gpgpu-sim/cuda_gpu.hh"
+
 #include "cuda-sim.h"
 
 #include "instructions.h"
@@ -476,19 +478,25 @@ void *gpgpu_t::gpu_mallocarray(size_t size) {
 }
 
 void gpgpu_t::memcpy_to_gpu(size_t dst_start_addr, const void *src,
-                            size_t count) {
+                             size_t count) {
   if (g_debug_execution >= 3) {
     printf(
         "GPGPU-Sim PTX: copying %zu bytes from CPU[0x%Lx] to GPU[0x%Lx] ... ",
         count, (unsigned long long)src, (unsigned long long)dst_start_addr);
     fflush(stdout);
   }
-  char *src_data = (char *)src;
-  for (unsigned n = 0; n < count; n++)
-    m_global_mem->write(dst_start_addr + n, 1, src_data + n, NULL, NULL);
+  if (gpgpu_ctx->gem5IntegrationEnabled() && gpgpu_ctx->getGem5CudaGPU()) {
+    gpgpu_ctx->getGem5CudaGPU()->memcpy(const_cast<void *>(src),
+                                        reinterpret_cast<void *>(dst_start_addr),
+                                        count, NULL,
+                                        stream_memcpy_host_to_device);
+  }
+  if (m_global_mem) {
+    const char *src_data = static_cast<const char *>(src);
+    for (unsigned n = 0; n < count; n++)
+      m_global_mem->write(dst_start_addr + n, 1, src_data + n, NULL, NULL);
+  }
 
-  // Copy into the performance model.
-  // extern gpgpu_sim* g_the_gpu;
   gpgpu_ctx->the_gpgpusim->g_the_gpu->perf_memcpy_to_gpu(dst_start_addr, count);
   if (g_debug_execution >= 3) {
     printf(" done.\n");
@@ -502,13 +510,17 @@ void gpgpu_t::memcpy_from_gpu(void *dst, size_t src_start_addr, size_t count) {
            count, (unsigned long long)src_start_addr, (unsigned long long)dst);
     fflush(stdout);
   }
-  unsigned char *dst_data = (unsigned char *)dst;
-  for (unsigned n = 0; n < count; n++)
-    m_global_mem->read(src_start_addr + n, 1, dst_data + n);
+  if (gpgpu_ctx->gem5IntegrationEnabled() && gpgpu_ctx->getGem5CudaGPU()) {
+    gpgpu_ctx->getGem5CudaGPU()->memcpy(reinterpret_cast<void *>(src_start_addr),
+                                        dst, count, NULL,
+                                        stream_memcpy_device_to_host);
+  }
+  if (m_global_mem) {
+    unsigned char *dst_data = static_cast<unsigned char *>(dst);
+    for (unsigned n = 0; n < count; n++)
+      m_global_mem->read(src_start_addr + n, 1, dst_data + n);
+  }
 
-  // Copy into the performance model.
-  // extern gpgpu_sim* g_the_gpu;
-  gpgpu_ctx->the_gpgpusim->g_the_gpu->perf_memcpy_to_gpu(src_start_addr, count);
   if (g_debug_execution >= 3) {
     printf(" done.\n");
     fflush(stdout);
@@ -521,10 +533,17 @@ void gpgpu_t::memcpy_gpu_to_gpu(size_t dst, size_t src, size_t count) {
            count, (unsigned long long)src, (unsigned long long)dst);
     fflush(stdout);
   }
-  for (unsigned n = 0; n < count; n++) {
-    unsigned char tmp;
-    m_global_mem->read(src + n, 1, &tmp);
-    m_global_mem->write(dst + n, 1, &tmp, NULL, NULL);
+  if (gpgpu_ctx->gem5IntegrationEnabled() && gpgpu_ctx->getGem5CudaGPU()) {
+    gpgpu_ctx->getGem5CudaGPU()->memcpy(reinterpret_cast<void *>(src),
+                                        reinterpret_cast<void *>(dst), count,
+                                        NULL, stream_memcpy_device_to_device);
+  }
+  if (m_global_mem) {
+    for (unsigned n = 0; n < count; n++) {
+      unsigned char tmp;
+      m_global_mem->read(src + n, 1, &tmp);
+      m_global_mem->write(dst + n, 1, &tmp, NULL, NULL);
+    }
   }
   if (g_debug_execution >= 3) {
     printf(" done.\n");
@@ -534,15 +553,18 @@ void gpgpu_t::memcpy_gpu_to_gpu(size_t dst, size_t src, size_t count) {
 
 void gpgpu_t::gpu_memset(size_t dst_start_addr, int c, size_t count) {
   if (g_debug_execution >= 3) {
-    printf(
-        "GPGPU-Sim PTX: setting %zu bytes of memory to 0x%x starting at "
-        "0x%Lx... ",
-        count, (unsigned char)c, (unsigned long long)dst_start_addr);
+    printf("GPGPU-Sim PTX: setting %zu bytes of memory to 0x%x starting at 0x%Lx... ",
+           count, (unsigned char)c, (unsigned long long)dst_start_addr);
     fflush(stdout);
   }
-  unsigned char c_value = (unsigned char)c;
-  for (unsigned n = 0; n < count; n++)
-    m_global_mem->write(dst_start_addr + n, 1, &c_value, NULL, NULL);
+  if (gpgpu_ctx->gem5IntegrationEnabled() && gpgpu_ctx->getGem5CudaGPU()) {
+    gpgpu_ctx->getGem5CudaGPU()->memset(dst_start_addr, c, count, NULL);
+  }
+  if (m_global_mem) {
+    unsigned char c_value = static_cast<unsigned char>(c);
+    for (unsigned n = 0; n < count; n++)
+      m_global_mem->write(dst_start_addr + n, 1, &c_value, NULL, NULL);
+  }
   if (g_debug_execution >= 3) {
     printf(" done.\n");
     fflush(stdout);
@@ -1882,6 +1904,14 @@ void ptx_thread_info::ptx_exec_inst(warp_inst_t &inst, unsigned lane_id) {
       delete pJ;
       pI = pI_saved;
 
+      if (m_gpu->gpgpu_ctx->gem5IntegrationEnabled() &&
+          m_gpu->gpgpu_ctx->getGem5CudaGPU()) {
+        unsigned smid = get_hw_sid();
+        m_gpu->gpgpu_ctx->getGem5CudaGPU()
+            ->getCudaCore(smid)
+            ->record_inst(op_classification);
+      }
+
       // Run exit instruction if exit option included
       if (pI->is_exit()) exit_impl(pI, this);
     }
@@ -2275,6 +2305,50 @@ void cuda_sim::gpgpu_ptx_sim_register_global_variable(void *hostVar,
          deviceName);
   g_global_name_lookup[hostVar] = deviceName;
 }
+std::string cuda_sim::gpgpu_ptx_sim_hostvar_to_sym_name(const char *hostVar) {
+  printf("GPGPU-Sim PTX: starting gpgpu_ptx_sim_memcpy_symbol with hostVar 0x%p\n",
+         hostVar);
+  bool found_sym = false;
+  std::string sym_name;
+  std::map<const void *, std::string>::iterator c =
+      gpgpu_ctx->func_sim->g_const_name_lookup.find(hostVar);
+  if (c != gpgpu_ctx->func_sim->g_const_name_lookup.end()) {
+    found_sym = true;
+    sym_name = c->second;
+  }
+  std::map<const void *, std::string>::iterator g =
+      gpgpu_ctx->func_sim->g_global_name_lookup.find(hostVar);
+  if (g != gpgpu_ctx->func_sim->g_global_name_lookup.end()) {
+    if (found_sym) {
+      printf(
+          "Execution error: PTX symbol \"%s\" w/ hostVar=0x%Lx is declared both const and global?\n",
+          sym_name.c_str(), (unsigned long long)hostVar);
+      abort();
+    }
+    found_sym = true;
+    sym_name = g->second;
+  }
+  if (!found_sym) {
+    if (g_globals.find(hostVar) != g_globals.end()) {
+      found_sym = true;
+      sym_name = hostVar;
+    }
+    if (g_constants.find(hostVar) != g_constants.end()) {
+      found_sym = true;
+      sym_name = hostVar;
+    }
+  }
+  if (!found_sym) {
+    printf("Execution error: No information for PTX symbol w/ hostVar=0x%Lx\n",
+           (unsigned long long)hostVar);
+    abort();
+  } else {
+    printf("GPGPU-Sim PTX: gpgpu_ptx_sim_memcpy_symbol: Found PTX symbol w/ hostVar=0x%Lx\n",
+           (unsigned long long)hostVar);
+  }
+  return sym_name;
+}
+
 
 void cuda_sim::gpgpu_ptx_sim_memcpy_symbol(const char *hostVar, const void *src,
                                            size_t count, size_t offset, int to,
@@ -2930,3 +3004,13 @@ void functionalCoreSim::warp_exit(unsigned warp_id) {
     }
   }
 }
+
+
+
+
+
+
+
+
+
+

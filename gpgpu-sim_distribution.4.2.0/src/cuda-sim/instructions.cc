@@ -51,6 +51,7 @@ class ptx_recognizer;
 #include "../abstract_hardware_model.h"
 #include "../gpgpu-sim/gpu-sim.h"
 #include "../gpgpu-sim/shader.h"
+#include "gpu/gpgpu-sim/cuda_gpu.hh"
 #include "cuda-math.h"
 #include "cuda_device_printf.h"
 #include "ptx.tab.h"
@@ -1196,7 +1197,7 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
 
   memory_space *mem = NULL;
   if (space == global_space)
-    mem = thread->get_global_memory();
+    panic("gem5-gpu: Global atomics shouldn't call atom_callback!\\n");
   else if (space == shared_space)
     mem = thread->m_shared_mem;
   else
@@ -3386,34 +3387,49 @@ void ld_exec(const ptx_instruction *pI, ptx_thread_info *thread) {
 
   decode_space(space, thread, src1, mem, addr);
 
-  size_t size;
-  int t;
-  data.u64 = 0;
-  type_info_key::type_decode(type, size, t);
-  if (!vector_spec) {
-    mem->read(addr, size / 8, &data.s64);
-    if (type == S16_TYPE || type == S32_TYPE) sign_extend(data, size, dst);
-    thread->set_operand_value(dst, data, type, thread, pI);
-  } else {
-    ptx_reg_t data1, data2, data3, data4;
-    mem->read(addr, size / 8, &data1.s64);
-    mem->read(addr + size / 8, size / 8, &data2.s64);
-    if (vector_spec != V2_TYPE) {  // either V3 or V4
-      mem->read(addr + 2 * size / 8, size / 8, &data3.s64);
-      if (vector_spec != V3_TYPE) {  // v4
-        mem->read(addr + 3 * size / 8, size / 8, &data4.s64);
-        thread->set_vector_operand_values(dst, data1, data2, data3, data4);
-      } else  // v3
-        thread->set_vector_operand_values(dst, data1, data2, data3, data3);
-    } else  // v2
-      thread->set_vector_operand_values(dst, data1, data2, data2, data2);
+  gpgpu_sim *gpu = thread->get_gpu();
+  gem5::CudaGPU *cuda_gpu = NULL;
+  bool gem5_handles_mem = false;
+  if (gpu && gpu->gpgpu_ctx && gpu->gpgpu_ctx->gem5IntegrationEnabled()) {
+    cuda_gpu = gpu->gpgpu_ctx->getGem5CudaGPU();
+  }
+  
+  if (cuda_gpu) {
+    auto *core = cuda_gpu->getCudaCore(thread->get_hw_sid());
+    if (core) core->record_ld(space);
+    gem5_handles_mem =
+        (space.get_type() == global_space || space.get_type() == const_space ||
+         space.get_type() == local_space);
+  }
+
+  if (!gem5_handles_mem) {
+    size_t size;
+    int t;
+    data.u64 = 0;
+    type_info_key::type_decode(type, size, t);
+    if (!vector_spec) {
+      mem->read(addr, size / 8, &data.s64);
+      if (type == S16_TYPE || type == S32_TYPE) sign_extend(data, size, dst);
+      thread->set_operand_value(dst, data, type, thread, pI);
+    } else {
+      ptx_reg_t data1, data2, data3, data4;
+      mem->read(addr, size / 8, &data1.s64);
+      mem->read(addr + size / 8, size / 8, &data2.s64);
+      if (vector_spec != V2_TYPE) {  // either V3 or V4
+        mem->read(addr + 2 * size / 8, size / 8, &data3.s64);
+        if (vector_spec != V3_TYPE) {  // v4
+          mem->read(addr + 3 * size / 8, size / 8, &data4.s64);
+          thread->set_vector_operand_values(dst, data1, data2, data3, data4);
+        } else {  // v3
+          thread->set_vector_operand_values(dst, data1, data2, data3, data3);
+        }
+      } else {  // v2
+        thread->set_vector_operand_values(dst, data1, data2, data2, data2);
+      }
+    }
   }
   thread->m_last_effective_address = addr;
   thread->m_last_memory_space = space;
-}
-
-void ld_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  ld_exec(pI, thread);
 }
 void ldu_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ld_exec(pI, thread);
@@ -5793,7 +5809,6 @@ void st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   const operand_info &src1 = pI->src1();  // may be scalar or vector of regs
   unsigned type = pI->get_type();
   ptx_reg_t addr_reg = thread->get_operand_value(dst, dst, type, thread, 1);
-  ptx_reg_t data;
   memory_space_t space = pI->get_space();
   unsigned vector_spec = pI->get_vector();
 
@@ -5802,43 +5817,59 @@ void st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 
   decode_space(space, thread, dst, mem, addr);
 
-  size_t size;
-  int t;
-  type_info_key::type_decode(type, size, t);
+  gpgpu_sim *gpu = thread->get_gpu();
+  gem5::CudaGPU *cuda_gpu = NULL;
+  bool gem5_handles_mem = false;
+  if (gpu && gpu->gpgpu_ctx && gpu->gpgpu_ctx->gem5IntegrationEnabled()) {
+    cuda_gpu = gpu->gpgpu_ctx->getGem5CudaGPU();
+  }
+  if (cuda_gpu) {
+    auto *core = cuda_gpu->getCudaCore(thread->get_hw_sid());
+    if (core) core->record_st(space);
+    gem5_handles_mem =
+        (space.get_type() == global_space || space.get_type() == const_space ||
+         space.get_type() == local_space);
+  }
 
-  if (!vector_spec) {
-    data = thread->get_operand_value(src1, dst, type, thread, 1);
-    mem->write(addr, size / 8, &data.s64, thread, pI);
-  } else {
-    if (vector_spec == V2_TYPE) {
-      ptx_reg_t *ptx_regs = new ptx_reg_t[2];
-      thread->get_vector_operand_values(src1, ptx_regs, 2);
-      mem->write(addr, size / 8, &ptx_regs[0].s64, thread, pI);
-      mem->write(addr + size / 8, size / 8, &ptx_regs[1].s64, thread, pI);
-      delete[] ptx_regs;
-    }
-    if (vector_spec == V3_TYPE) {
-      ptx_reg_t *ptx_regs = new ptx_reg_t[3];
-      thread->get_vector_operand_values(src1, ptx_regs, 3);
-      mem->write(addr, size / 8, &ptx_regs[0].s64, thread, pI);
-      mem->write(addr + size / 8, size / 8, &ptx_regs[1].s64, thread, pI);
-      mem->write(addr + 2 * size / 8, size / 8, &ptx_regs[2].s64, thread, pI);
-      delete[] ptx_regs;
-    }
-    if (vector_spec == V4_TYPE) {
-      ptx_reg_t *ptx_regs = new ptx_reg_t[4];
-      thread->get_vector_operand_values(src1, ptx_regs, 4);
-      mem->write(addr, size / 8, &ptx_regs[0].s64, thread, pI);
-      mem->write(addr + size / 8, size / 8, &ptx_regs[1].s64, thread, pI);
-      mem->write(addr + 2 * size / 8, size / 8, &ptx_regs[2].s64, thread, pI);
-      mem->write(addr + 3 * size / 8, size / 8, &ptx_regs[3].s64, thread, pI);
-      delete[] ptx_regs;
+  if (!gem5_handles_mem) {
+    size_t size;
+    int t;
+    type_info_key::type_decode(type, size, t);
+
+    if (!vector_spec) {
+      ptx_reg_t data =
+          thread->get_operand_value(src1, dst, type, thread, 1);
+      mem->write(addr, size / 8, &data.s64, thread, pI);
+    } else {
+      if (vector_spec == V2_TYPE) {
+        ptx_reg_t *ptx_regs = new ptx_reg_t[2];
+        thread->get_vector_operand_values(src1, ptx_regs, 2);
+        mem->write(addr, size / 8, &ptx_regs[0].s64, thread, pI);
+        mem->write(addr + size / 8, size / 8, &ptx_regs[1].s64, thread, pI);
+        delete[] ptx_regs;
+      }
+      if (vector_spec == V3_TYPE) {
+        ptx_reg_t *ptx_regs = new ptx_reg_t[3];
+        thread->get_vector_operand_values(src1, ptx_regs, 3);
+        mem->write(addr, size / 8, &ptx_regs[0].s64, thread, pI);
+        mem->write(addr + size / 8, size / 8, &ptx_regs[1].s64, thread, pI);
+        mem->write(addr + 2 * size / 8, size / 8, &ptx_regs[2].s64, thread, pI);
+        delete[] ptx_regs;
+      }
+      if (vector_spec == V4_TYPE) {
+        ptx_reg_t *ptx_regs = new ptx_reg_t[4];
+        thread->get_vector_operand_values(src1, ptx_regs, 4);
+        mem->write(addr, size / 8, &ptx_regs[0].s64, thread, pI);
+        mem->write(addr + size / 8, size / 8, &ptx_regs[1].s64, thread, pI);
+        mem->write(addr + 2 * size / 8, size / 8, &ptx_regs[2].s64, thread, pI);
+        mem->write(addr + 3 * size / 8, size / 8, &ptx_regs[3].s64, thread, pI);
+        delete[] ptx_regs;
+      }
     }
   }
   thread->m_last_effective_address = addr;
   thread->m_last_memory_space = space;
 }
-
 void sub_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ptx_reg_t data;
   int overflow = 0;
@@ -6046,7 +6077,6 @@ void textureNormalizeOutput(const struct cudaChannelFormatDesc &desc,
 }
 
 void tex_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-#if (CUDART_VERSION <= 1200)
   unsigned dimension = pI->dimension();
   const operand_info &dst =
       pI->dst();  // the registers to which fetched texel will be placed
@@ -6374,7 +6404,6 @@ void tex_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   }
 
   thread->set_vector_operand_values(dst, data1, data2, data3, data4);
-#endif
 }
 
 void txq_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -6654,3 +6683,7 @@ void video_mem_instruction(const ptx_instruction *pI, ptx_thread_info *thread,
 
   return;
 }
+
+
+
+

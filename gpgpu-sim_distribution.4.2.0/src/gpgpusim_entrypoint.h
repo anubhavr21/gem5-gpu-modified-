@@ -37,6 +37,16 @@
 // extern time_t g_simulation_starttime;
 class gpgpu_context;
 
+class stream_manager;
+namespace gem5 {
+class CudaGPU;
+}
+
+gpgpu_sim *gem5_ptx_sim_init_perf(stream_manager **p_stream_manager,
+                                  gem5::CudaGPU *cuda_gpu,
+                                  const char *config_path);
+
+
 class GPGPUsim_ctx {
  public:
   GPGPUsim_ctx(gpgpu_context *ctx) {
@@ -74,5 +84,6 @@ class GPGPUsim_ctx {
   bool g_sim_done;
   bool break_limit;
 };
+
 
 #endif

@@ -41,22 +41,7 @@
 #define MAX(a, b) (((a) > (b)) ? (a) : (b))
 
 static int sg_argc = 3;
-static const char *sg_argv[] = {"", "-config", "gpgpusim.config"};
-
-// Help funcs to avoid multiple '->' for SST
-GPGPUsim_ctx *GPGPUsim_ctx_ptr() { return GPGPU_Context()->the_gpgpusim; }
-
-class sst_gpgpu_sim *g_the_gpu() {
-  return static_cast<sst_gpgpu_sim *>(GPGPUsim_ctx_ptr()->g_the_gpu);
-}
-
-class stream_manager *g_stream_manager() {
-  return GPGPUsim_ctx_ptr()->g_stream_manager;
-}
-
-// SST callback
-extern void SST_callback_cudaThreadSynchronize_done();
-__attribute__((weak)) void SST_callback_cudaThreadSynchronize_done() {}
+static const char *sg_argv[] = {"", "-config", "gpgpusim.config"};\n\n// Help funcs to avoid multiple '->' for SST\nGPGPUsim_ctx *GPGPUsim_ctx_ptr() { return GPGPU_Context()->the_gpgpusim; }\n\nclass sst_gpgpu_sim *g_the_gpu() {\n  return static_cast<sst_gpgpu_sim *>(GPGPUsim_ctx_ptr()->g_the_gpu);\n}\n\nclass stream_manager *g_stream_manager() {\n  return GPGPUsim_ctx_ptr()->g_stream_manager;\n}\n\n// SST callback\nextern void SST_callback_cudaThreadSynchronize_done();\n__attribute__((weak)) void SST_callback_cudaThreadSynchronize_done() {}\n
 
 void *gpgpu_sim_thread_sequential(void *ctx_ptr) {
   gpgpu_context *ctx = (gpgpu_context *)ctx_ptr;
@@ -83,6 +68,72 @@ void *gpgpu_sim_thread_sequential(void *ctx_ptr) {
   return NULL;
 }
 
+bool sst_sim_cycles = false;
+
+bool SST_Cycle() {
+  // Check if Synchronize is done when SST previously requested
+  // cudaThreadSynchronize
+  if (GPGPU_Context()->requested_synchronize &&
+      ((g_stream_manager()->empty() && !GPGPUsim_ctx_ptr()->g_sim_active) ||
+       GPGPUsim_ctx_ptr()->g_sim_done)) {
+    SST_callback_cudaThreadSynchronize_done();
+    GPGPU_Context()->requested_synchronize = false;
+  }
+
+  if (g_stream_manager()->empty_protected() &&
+      !GPGPUsim_ctx_ptr()->g_sim_done && !g_the_gpu()->active()) {
+    GPGPUsim_ctx_ptr()->g_sim_active = false;
+    return false;
+  }
+
+  if (g_stream_manager()->operation(&sst_sim_cycles) &&
+      !g_the_gpu()->active()) {
+    if (sst_sim_cycles) {
+      sst_sim_cycles = false;
+    }
+    return false;
+  }
+
+  GPGPUsim_ctx_ptr()->g_sim_active = true;
+
+  // functional simulation
+  if (g_the_gpu()->is_functional_sim()) {
+    kernel_info_t *kernel = g_the_gpu()->get_functional_kernel();
+    assert(kernel);
+    GPGPUsim_ctx_ptr()->gpgpu_ctx->func_sim->gpgpu_cuda_ptx_sim_main_func(
+        *kernel);
+    g_the_gpu()->finish_functional_sim(kernel);
+  }
+
+  // performance simulation
+  if (g_the_gpu()->active()) {
+    g_the_gpu()->SST_cycle();
+    sst_sim_cycles = true;
+    g_the_gpu()->deadlock_check();
+  } else {
+    if (g_the_gpu()->cycle_insn_cta_max_hit()) {
+      g_stream_manager()->stop_all_running_kernels();
+      GPGPUsim_ctx_ptr()->g_sim_done = true;
+      GPGPUsim_ctx_ptr()->g_sim_active = false;
+      GPGPUsim_ctx_ptr()->break_limit = true;
+    }
+  }
+
+  if (!g_the_gpu()->active()) {
+    g_the_gpu()->print_stats(GPGPUsim_ctx_ptr()->g_the_gpu->last_streamID);
+    g_the_gpu()->update_stats();
+    GPGPU_Context()->print_simulation_time();
+  }
+
+  if (GPGPUsim_ctx_ptr()->break_limit) {
+    printf(
+        "GPGPU-Sim: ** break due to reaching the maximum cycles (or "
+        "instructions) **\n");
+    return true;
+  }
+
+  return false;
+}
 static void termination_callback() {
   printf("GPGPU-Sim: *** exit detected ***\n");
   fflush(stdout);
@@ -199,7 +250,6 @@ bool SST_Cycle() {
   if (g_stream_manager()->empty_protected() &&
       !GPGPUsim_ctx_ptr()->g_sim_done && !g_the_gpu()->active()) {
     GPGPUsim_ctx_ptr()->g_sim_active = false;
-    // printf("stream is empty %d \n",  g_stream_manager->empty());
     return false;
   }
 
@@ -211,7 +261,6 @@ bool SST_Cycle() {
     return false;
   }
 
-  // printf("GPGPU-Sim: Give GPU Cycle\n");
   GPGPUsim_ctx_ptr()->g_sim_active = true;
 
   // functional simulation
@@ -252,7 +301,6 @@ bool SST_Cycle() {
 
   return false;
 }
-
 void gpgpu_context::synchronize() {
   printf("GPGPU-Sim: synchronize waiting for inactive GPU simulation\n");
   the_gpgpusim->g_stream_manager->print(stdout);
@@ -325,15 +373,7 @@ gpgpu_sim *gpgpu_context::gpgpu_ptx_sim_init_perf() {
   assert(setlocale(LC_NUMERIC, "C"));
   the_gpgpusim->g_the_gpu_config->init();
 
-  if (the_gpgpusim->g_the_gpu_config->is_SST_mode()) {
-    // Create SST specific GPGPUSim
-    the_gpgpusim->g_the_gpu =
-        new sst_gpgpu_sim(*(the_gpgpusim->g_the_gpu_config), this);
-  } else {
-    the_gpgpusim->g_the_gpu =
-        new exec_gpgpu_sim(*(the_gpgpusim->g_the_gpu_config), this);
-  }
-  the_gpgpusim->g_stream_manager = new stream_manager(
+  if (the_gpgpusim->g_the_gpu_config->is_SST_mode()) {\r\n    the_gpgpusim->g_the_gpu =\r\n        new sst_gpgpu_sim(*(the_gpgpusim->g_the_gpu_config), this);\r\n  } else {\r\n    the_gpgpusim->g_the_gpu =\r\n        new exec_gpgpu_sim(*(the_gpgpusim->g_the_gpu_config), this);\r\n  }\r\n  the_gpgpusim->g_stream_manager = new stream_manager(
       (the_gpgpusim->g_the_gpu), func_sim->g_cuda_launch_blocking);
 
   the_gpgpusim->g_simulation_starttime = time((time_t *)NULL);
@@ -348,17 +388,12 @@ gpgpu_sim *gpgpu_context::gpgpu_ptx_sim_init_perf() {
 void gpgpu_context::start_sim_thread(int api) {
   if (the_gpgpusim->g_sim_done) {
     the_gpgpusim->g_sim_done = false;
-    if (the_gpgpusim->g_the_gpu_config->is_SST_mode()) {
-      // Do not create concurrent thread in SST mode
-      g_the_gpu()->init();
+    if (api == 1) {
+      pthread_create(&(the_gpgpusim->g_simulation_thread), NULL,
+                     gpgpu_sim_thread_concurrent, (void *)this);
     } else {
-      if (api == 1) {
-        pthread_create(&(the_gpgpusim->g_simulation_thread), NULL,
-                       gpgpu_sim_thread_concurrent, (void *)this);
-      } else {
-        pthread_create(&(the_gpgpusim->g_simulation_thread), NULL,
-                       gpgpu_sim_thread_sequential, (void *)this);
-      }
+      pthread_create(&(the_gpgpusim->g_simulation_thread), NULL,
+                     gpgpu_sim_thread_sequential, (void *)this);
     }
   }
 }
@@ -412,3 +447,40 @@ int cuda_sim::gpgpu_opencl_ptx_sim_main_func(kernel_info_t *grid) {
   gpgpu_cuda_ptx_sim_main_func(*grid, true);
   return 0;
 }
+
+void gpgpu_context::enableGem5Integration(gem5::CudaGPU *gpu) {
+  gem5CudaGPU = gpu;
+  gem5_integration = true;
+  assert(gem5CudaGPU);
+}
+
+
+gpgpu_sim *gem5_ptx_sim_init_perf(stream_manager **p_stream_manager,
+                                  gem5::CudaGPU *cuda_gpu,
+                                  const char *config_path) {
+  //ctx owns global runtime state(CUDA API front-end, parser, stream manager handle) 
+  //whereas gpu is performance model instance 
+  gpgpu_context *ctx = GPGPU_Context();
+  ctx->enableGem5Integration(cuda_gpu);
+  assert(cuda_gpu);
+  if (config_path && config_path[0]) {
+    sg_argv[2] = config_path; //replacing the default gpgpusim.config with config_path
+  }
+  gpgpu_sim *gpu = ctx->gpgpu_ptx_sim_init_perf();
+  if (p_stream_manager) {
+    *p_stream_manager = ctx->the_gpgpusim->g_stream_manager;
+  }
+  return gpu;
+}
+
+
+
+
+
+
+
+
+
+
+
+

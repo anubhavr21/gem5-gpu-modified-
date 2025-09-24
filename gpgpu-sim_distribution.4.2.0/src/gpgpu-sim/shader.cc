@@ -35,6 +35,8 @@
 #include <limits.h>
 #include <string.h>
 #include "../../libcuda/gpgpu_context.h"
+#include "base/misc.hh"
+#include "gpu/gpgpu-sim/cuda_gpu.hh"
 #include "../cuda-sim/cuda-sim.h"
 #include "../cuda-sim/ptx-stats.h"
 #include "../cuda-sim/ptx_sim.h"
@@ -48,8 +50,20 @@
 #include "mem_latency_stat.h"
 #include "shader_trace.h"
 #include "stat-tool.h"
+#include "gpu-cache_gem5.h"
 #include "traffic_breakdown.h"
 #include "visualizer.h"
+
+namespace {
+
+inline gem5::CudaGPU *get_gem5_cuda_gpu(gpgpu_sim *gpu) {
+  if (!gpu) return nullptr;
+  gpgpu_context *ctx = gpu->gpgpu_ctx;
+  if (!ctx || !ctx->gem5IntegrationEnabled()) return nullptr;
+  return ctx->getGem5CudaGPU();
+}
+
+}  // namespace
 
 #define PRIORITIZE_MSHR_OVER_WB 1
 #define MAX(a, b) (((a) > (b)) ? (a) : (b))
@@ -179,9 +193,16 @@ void shader_core_ctx::create_front_pipeline() {
 #define STRSIZE 1024
   char name[STRSIZE];
   snprintf(name, STRSIZE, "L1I_%03d", m_sid);
-  m_L1I = new read_only_cache(name, m_config->m_L1I_config, m_sid,
+  gem5::CudaGPU *cuda_gpu = get_gem5_cuda_gpu(m_gpu);
+  if (cuda_gpu) {
+    m_L1I = new l1icache_gem5(m_gpu, name, m_config->m_L1I_config, m_sid,
                               get_shader_instruction_cache_id(), m_icnt,
-                              IN_L1I_MISS_QUEUE, OTHER_GPU_CACHE, m_gpu);
+                              IN_L1I_MISS_QUEUE, OTHER_GPU_CACHE);
+  } else {
+    m_L1I = new read_only_cache(name, m_config->m_L1I_config, m_sid,
+                                get_shader_instruction_cache_id(), m_icnt,
+                                IN_L1I_MISS_QUEUE, OTHER_GPU_CACHE, m_gpu);
+  }
 }
 
 void shader_core_ctx::create_schedulers() {
@@ -922,19 +943,29 @@ void shader_core_ctx::decode() {
 }
 
 void shader_core_ctx::fetch() {
+  gem5::CudaGPU *cuda_gpu = get_gem5_cuda_gpu(m_gpu);
+  bool gem5_enabled = cuda_gpu != nullptr;
+  address_type inst_base =
+      gem5_enabled ? static_cast<address_type>(cuda_gpu->getInstBaseVaddr())
+                   : PROGRAM_MEM_START;
   if (!m_inst_fetch_buffer.m_valid) {
     if (m_L1I->access_ready()) {
       mem_fetch *mf = m_L1I->next_access();
-      m_warp[mf->get_wid()]->clear_imiss_pending();
+      unsigned wid = mf->get_wid();
+      m_warp[wid]->clear_imiss_pending();
+      address_type warp_pc = m_warp[wid]->get_pc();
+      if (gem5_enabled) {
+        assert(mf->get_addr() == warp_pc + inst_base);
+      } else {
+        assert(warp_pc ==
+               (mf->get_addr() -
+                PROGRAM_MEM_START));  // Verify that we got the instruction we
+                                      // were expecting.
+      }
       m_inst_fetch_buffer =
-          ifetch_buffer_t(m_warp[mf->get_wid()]->get_pc(),
-                          mf->get_access_size(), mf->get_wid());
-      assert(m_warp[mf->get_wid()]->get_pc() ==
-             (mf->get_addr() -
-              PROGRAM_MEM_START));  // Verify that we got the instruction we
-                                    // were expecting.
+          ifetch_buffer_t(warp_pc, mf->get_access_size(), wid);
       m_inst_fetch_buffer.m_valid = true;
-      m_warp[mf->get_wid()]->set_last_fetch(m_gpu->gpu_sim_cycle);
+      m_warp[wid]->set_last_fetch(m_gpu->gpu_sim_cycle);
       delete mf;
     } else {
       // find an active warp with space in instruction buffer that is not
@@ -976,9 +1007,8 @@ void shader_core_ctx::fetch() {
         if (!m_warp[warp_id]->functional_done() &&
             !m_warp[warp_id]->imiss_pending() &&
             m_warp[warp_id]->ibuffer_empty()) {
-          address_type pc;
-          pc = m_warp[warp_id]->get_pc();
-          address_type ppc = pc + PROGRAM_MEM_START;
+          address_type pc = m_warp[warp_id]->get_pc();
+          address_type ppc = pc + inst_base;
           unsigned nbytes = 16;
           unsigned offset_in_block =
               pc & (m_config->m_L1I_config.get_line_sz() - 1);
@@ -987,10 +1017,12 @@ void shader_core_ctx::fetch() {
 
           // TODO: replace with use of allocator
           // mem_fetch *mf = m_mem_fetch_allocator->alloc()
+          unsigned ctrl_size = gem5_enabled ? 0 : READ_PACKET_SIZE;
+          // gem5 handles packet control headers via its own transport.
           mem_access_t acc(INST_ACC_R, ppc, nbytes, false, m_gpu->gpgpu_ctx);
           mem_fetch *mf = new mem_fetch(
               acc, NULL, m_warp[warp_id]->get_kernel_info()->get_streamID(),
-              READ_PACKET_SIZE, warp_id, m_sid, m_tpc, m_memory_config,
+              ctrl_size, warp_id, m_sid, m_tpc, m_memory_config,
               m_gpu->gpu_tot_sim_cycle + m_gpu->gpu_sim_cycle);
           std::list<cache_event> events;
           enum cache_request_status status;
@@ -1728,6 +1760,8 @@ unsigned shader_core_ctx::translate_local_memaddr(
   // local memory, but these need to be mapped to a shared address space for
   // timing simulation.  We do that mapping here.
 
+  gem5::CudaGPU *cuda_gpu = get_gem5_cuda_gpu(get_gpu());
+  bool gem5_enabled = cuda_gpu != nullptr;
   address_type thread_base = 0;
   unsigned max_concurrent_threads = 0;
   if (m_config->gpgpu_local_mem_map) {
@@ -1750,11 +1784,18 @@ unsigned shader_core_ctx::translate_local_memaddr(
     max_concurrent_threads =
         kernel_padded_threads_per_cta * kernel_max_cta_per_shader * num_shader;
   } else {
+    if (gem5_enabled) {
+      panic("gem5-gpu does not work with legacy local mapping!\n");
+    }
     // legacy mapping that maps the same address in the local memory space of
     // all threads to a single contiguous address region
     thread_base = 4 * (m_config->n_thread_per_shader * m_sid + tid);
     max_concurrent_threads = num_shader * m_config->n_thread_per_shader;
   }
+  address_type base_address =
+      gem5_enabled
+          ? static_cast<address_type>(cuda_gpu->getLocalBaseVaddr())
+          : LOCAL_GENERIC_START;
   assert(thread_base < 4 /*word size*/ * max_concurrent_threads);
 
   // If requested datasize > 4B, split into multiple 4B accesses
@@ -1773,7 +1814,12 @@ unsigned shader_core_ctx::translate_local_memaddr(
     for (unsigned i = 0; i < num_accesses; i++) {
       address_type local_word = localaddr / 4 + i;
       address_type linear_address = local_word * max_concurrent_threads * 4 +
-                                    thread_base + LOCAL_GENERIC_START;
+                                    thread_base + base_address;
+      if (gem5_enabled) {
+        assert(linear_address <
+               static_cast<address_type>(cuda_gpu->getLocalBaseVaddr()) +
+                   (LOCAL_MEM_SIZE_MAX * max_concurrent_threads));
+      }
       translated_addrs[i] = linear_address;
     }
   } else {
@@ -1786,7 +1832,12 @@ unsigned shader_core_ctx::translate_local_memaddr(
            local_word);  // Make sure access doesn't overflow into next 4B chunk
     address_type linear_address = local_word * max_concurrent_threads * 4 +
                                   local_word_offset + thread_base +
-                                  LOCAL_GENERIC_START;
+                                  base_address;
+    if (gem5_enabled) {
+      assert(linear_address <
+             static_cast<address_type>(cuda_gpu->getLocalBaseVaddr()) +
+                 (LOCAL_MEM_SIZE_MAX * max_concurrent_threads));
+    }
     translated_addrs[0] = linear_address;
   }
   return num_accesses;
@@ -2260,9 +2311,17 @@ bool ldst_unit::texture_cycle(warp_inst_t &inst, mem_stage_stall_type &rc_fail,
 bool ldst_unit::memory_cycle(warp_inst_t &inst,
                              mem_stage_stall_type &stall_reason,
                              mem_stage_access_type &access_type) {
-  if (inst.empty() || ((inst.space.get_type() != global_space) &&
-                       (inst.space.get_type() != local_space) &&
-                       (inst.space.get_type() != param_space_local)))
+  gem5::CudaGPU *cuda_gpu = get_gem5_cuda_gpu(m_core->get_gpu());
+  bool gem5_enabled = cuda_gpu != nullptr;
+  memory_space_t::space_type space = inst.space.get_type();
+  if (gem5_enabled &&
+      (space == global_space || space == const_space || space == local_space ||
+       space == param_space_local) &&
+      inst.op != BARRIER_OP && inst.op != MEMORY_BARRIER_OP) {
+    return memory_cycle_gem5(inst, stall_reason, access_type);
+  }
+  if (inst.empty() || ((space != global_space) && (space != local_space) &&
+                       (space != param_space_local)))
     return true;
   if (inst.active_count() == 0) return true;
   if (inst.accessq_empty()) return true;
@@ -2324,6 +2383,41 @@ bool ldst_unit::memory_cycle(warp_inst_t &inst,
       access_type = (iswrite) ? G_MEM_ST : G_MEM_LD;
   }
   return inst.accessq_empty();
+}
+
+bool ldst_unit::memory_cycle_gem5(warp_inst_t &inst,
+                                  mem_stage_stall_type &stall_reason,
+                                  mem_stage_access_type &access_type) {
+  if (inst.empty()) return true;
+  if (inst.active_count() == 0) return true;
+  assert(inst.accessq_empty());
+
+  stall_reason = NO_RC_FAIL;
+
+  gem5::CudaGPU *cuda_gpu = get_gem5_cuda_gpu(m_core->get_gpu());
+  assert(cuda_gpu);
+
+  bool rc_fail = cuda_gpu->getCudaCore(m_sid)->executeMemOp(inst);
+
+  if (rc_fail) {
+    stall_reason = ICNT_RC_FAIL;
+    bool iswrite = inst.is_store();
+    if (inst.space.is_local())
+      access_type = iswrite ? L_MEM_ST : L_MEM_LD;
+    else
+      access_type = iswrite ? G_MEM_ST : G_MEM_LD;
+    return false;
+  }
+
+  if (inst.is_load()) {
+    for (unsigned r = 0; r < MAX_OUTPUT_VALUES; r++) {
+      if (inst.out[r] > 0) {
+        m_pending_writes[inst.warp_id()][inst.out[r]]++;
+      }
+    }
+  }
+
+  return true;
 }
 
 bool ldst_unit::response_buffer_full() const {
@@ -2730,6 +2824,9 @@ void ldst_unit::writeback() {
       }
 
       m_next_wb.clear();
+      if (gem5::CudaGPU *cuda_gpu = get_gem5_cuda_gpu(m_core->get_gpu())) {
+        cuda_gpu->getCudaCore(m_sid)->writebackClear();
+      }
       m_last_inst_gpu_sim_cycle = m_core->get_gpu()->gpu_sim_cycle;
       m_last_inst_gpu_tot_sim_cycle = m_core->get_gpu()->gpu_tot_sim_cycle;
     }
@@ -2770,6 +2867,9 @@ void ldst_unit::writeback() {
         }
         break;
       case 3:  // global/local
+        if (get_gem5_cuda_gpu(m_core->get_gpu())) {
+          panic("This should never execute in gem5-gpu! Writebacks from CudaCore must occur with writebackInst()!");
+        }
         if (m_next_global) {
           m_next_wb = m_next_global->get_inst();
           if (m_next_global->isatomic()) {
@@ -2800,6 +2900,19 @@ void ldst_unit::writeback() {
   if (serviced_client != (unsigned)-1) {
     m_writeback_arb = (serviced_client + 1) % m_num_writeback_clients;
   }
+}
+
+bool ldst_unit::writebackInst(warp_inst_t &inst) {
+  if (m_next_wb.empty()) {
+    m_next_wb = inst;
+    if (m_next_wb.isatomic()) {
+      m_core->decrement_atomic_count(m_next_wb.warp_id(),
+                                         m_next_wb.active_count());
+    }
+  } else if (m_next_wb.get_uid() != inst.get_uid()) {
+    return false;
+  }
+  return true;
 }
 
 unsigned ldst_unit::clock_multiplier() const {
@@ -2986,6 +3099,9 @@ void shader_core_ctx::register_cta_thread_exit(unsigned cta_num,
     m_n_active_cta--;
     m_barriers.deallocate_barrier(cta_num);
     shader_CTA_count_unlog(m_sid, 1);
+    if (gem5::CudaGPU *cuda_gpu = get_gem5_cuda_gpu(get_gpu())) {
+      cuda_gpu->getCudaCore(m_sid)->record_block_commit(cta_num);
+    }
 
     SHADER_DPRINTF(
         LIVENESS,
@@ -3018,6 +3134,9 @@ void shader_core_ctx::register_cta_thread_exit(unsigned cta_num,
                        kernel->get_uid(), kernel->name().c_str(), m_sid);
 
         if (m_kernel == kernel) m_kernel = NULL;
+        if (gem5::CudaGPU *cuda_gpu = get_gem5_cuda_gpu(get_gpu())) {
+          cuda_gpu->getCudaCore(m_sid)->finishKernel();
+        }
         m_gpu->set_kernel_done(kernel);
       }
     }
@@ -4909,3 +5028,24 @@ void exec_shader_core_ctx::checkExecutionStatusAndUpdate(warp_inst_t &inst,
     }
   }
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

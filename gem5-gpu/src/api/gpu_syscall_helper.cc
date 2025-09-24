@@ -27,10 +27,13 @@
  */
 
 #include "gpu_syscall_helper.hh"
-#include "mem/ruby/system/System.hh"
-#include "mem/fs_translating_port_proxy.hh"
+#include "mem/translating_port_proxy.hh"
 #include "mem/se_translating_port_proxy.hh"
+// Keep Ruby available in the build even if not used here.
+#include "mem/ruby/system/RubySystem.hh"
 #include "sim/full_system.hh"
+
+using namespace gem5;
 
 GPUSyscallHelper::GPUSyscallHelper(ThreadContext *_tc, gpusyscall_t* _call_params)
     : tc(_tc), sim_params_ptr((Addr)_call_params), arg_lengths(NULL),
@@ -48,9 +51,11 @@ GPUSyscallHelper::readBlob(Addr addr, uint8_t* p, int size, ThreadContext *tc)
     assert(addr == (addr & __POINTER_MASK__));
 
     if (FullSystem) {
-        tc->getVirtProxy().readBlob(addr, p, size);
+        gem5::TranslatingPortProxy proxy(tc);
+        proxy.readBlob(addr, p, size);
     } else {
-        tc->getMemProxy().readBlob(addr, p, size);
+        gem5::SETranslatingPortProxy proxy(tc);
+        proxy.readBlob(addr, p, size);
     }
 }
 
@@ -59,28 +64,21 @@ GPUSyscallHelper::readString(Addr addr, uint8_t* p, int size, ThreadContext *tc)
 {
     assert(addr == (addr & __POINTER_MASK__));
 
-    // Ensure that the memory buffer is cleared
+    // Clear buffer and read a NUL-terminated string up to 'size' bytes.
     memset(p, 0, size);
 
-    // For each line in the read, grab the system's memory and check for
-    // null-terminating character
-    bool null_not_found = true;
-    Addr curr_addr;
-    int read_size;
-    unsigned block_size = RubySystem::getBlockSizeBytes();
-    int bytes_read = 0;
-    for (; bytes_read < size && null_not_found; bytes_read += read_size) {
-        curr_addr = addr + bytes_read;
-        read_size = block_size;
-        if (bytes_read == 0) read_size -= curr_addr % block_size;
-        if (bytes_read + read_size >= size) read_size = size - bytes_read;
-        readBlob(curr_addr, &p[bytes_read], read_size, tc);
-        for (int index = 0; index < read_size; ++index) {
-            if (p[bytes_read + index] == 0) null_not_found = false;
-        }
+    bool ok = false;
+    if (FullSystem) {
+        gem5::TranslatingPortProxy proxy(tc);
+        ok = proxy.tryReadString(reinterpret_cast<char*>(p), addr, size);
+    } else {
+        gem5::SETranslatingPortProxy proxy(tc);
+        ok = proxy.tryReadString(reinterpret_cast<char*>(p), addr, size);
     }
 
-    if (null_not_found) panic("Didn't find end of string at address %x (%s)!", addr, (char*)p);
+    if (!ok)
+        panic("Didn't find end of string at address %x (%s)!", addr,
+              (char*)p);
 }
 
 void
@@ -91,9 +89,11 @@ GPUSyscallHelper::writeBlob(Addr addr, uint8_t* p, int size, ThreadContext *tc, 
     if (is_ptr)
         size = __POINTER_SIZE__;
     if (FullSystem) {
-        tc->getVirtProxy().writeBlob(addr, p, size);
+        gem5::TranslatingPortProxy proxy(tc);
+        proxy.writeBlob(addr, p, size);
     } else {
-        tc->getMemProxy().writeBlob(addr, p, size);
+        gem5::SETranslatingPortProxy proxy(tc);
+        proxy.writeBlob(addr, p, size);
     }
 }
 

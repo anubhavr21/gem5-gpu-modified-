@@ -192,6 +192,7 @@ class cuda_sim {
                                               size_t size);
   void gpgpu_ptx_sim_register_const_variable(void *, const char *deviceName,
                                              size_t size);
+  std::string gpgpu_ptx_sim_hostvar_to_sym_name(const char *hostVar);
   void read_sim_environment_variables();
   void set_param_gpgpu_num_shaders(int num_shaders);
   struct rec_pts find_reconvergence_points(function_info *finfo);

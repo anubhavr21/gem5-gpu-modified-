@@ -64,6 +64,7 @@ void gpgpu_sim::gpgpu_debug() {
     unsigned num = i->first;
     brk_pt &b = i->second;
     if (b.is_watchpoint()) {
+      if (!m_global_mem) continue;
       unsigned addr = b.get_addr();
       unsigned new_value;
       m_global_mem->read(addr, 4, &new_value);
@@ -167,12 +168,16 @@ void gpgpu_sim::gpgpu_debug() {
       done = true;
     } else if (!strcmp(tok, "w")) {
       tok = strtok(NULL, " \t\n");
-      unsigned addr;
-      sscanf(tok, "%x", &addr);
-      unsigned value;
-      m_global_mem->read(addr, 4, &value);
-      m_global_mem->set_watch(addr, next_brkpt);
-      breakpoints[next_brkpt++] = brk_pt(addr, value);
+      if (!m_global_mem) {
+        printf("GPGPU-Sim PTX DBG: no global memory available for watchpoint\n");
+      } else {
+        unsigned addr;
+        sscanf(tok, "%x", &addr);
+        unsigned value;
+        m_global_mem->read(addr, 4, &value);
+        m_global_mem->set_watch(addr, next_brkpt);
+        breakpoints[next_brkpt++] = brk_pt(addr, value);
+      }
     } else if (!strcmp(tok, "l")) {
       if (brk_thd == NULL) {
         printf("no thread selected\n");

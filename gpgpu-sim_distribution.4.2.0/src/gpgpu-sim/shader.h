@@ -1370,6 +1370,7 @@ class ldst_unit : public pipelined_simd_unit {
   void flush();
   void invalidate();
   void writeback();
+  bool writebackInst(warp_inst_t &inst);
 
   // accessors
   virtual unsigned clock_multiplier() const;
@@ -1430,6 +1431,8 @@ class ldst_unit : public pipelined_simd_unit {
                      mem_stage_access_type &fail_type);
   bool memory_cycle(warp_inst_t &inst, mem_stage_stall_type &rc_fail,
                     mem_stage_access_type &fail_type);
+  bool memory_cycle_gem5(warp_inst_t &inst, mem_stage_stall_type &rc_fail,
+                         mem_stage_access_type &fail_type);
 
   virtual mem_stage_stall_type process_cache_access(
       cache_t *cache, new_addr_type address, warp_inst_t &inst,
@@ -2829,3 +2832,5 @@ class sst_memory_interface : public mem_fetch_interface {
 inline int scheduler_unit::get_sid() const { return m_shader->get_sid(); }
 
 #endif /* SHADER_H */
+
+

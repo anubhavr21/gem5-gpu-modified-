@@ -61,14 +61,14 @@
 typedef struct gpucall {
     int total_bytes;
     int num_args;
-    Addr arg_lengths;
-    Addr args;
-    Addr ret;
+    gem5::Addr arg_lengths;
+    gem5::Addr args;
+    gem5::Addr ret;
 } gpusyscall_t;
 
 class GPUSyscallHelper {
-    ThreadContext* tc;
-    Addr sim_params_ptr;
+    gem5::ThreadContext* tc;
+    gem5::Addr sim_params_ptr;
     gpusyscall_t sim_params;
     int* arg_lengths;
     unsigned char* args;
@@ -82,23 +82,23 @@ class GPUSyscallHelper {
     unsigned char* live_param;
 
     void decode_package();
-    void readBlob(Addr addr, uint8_t* p, int size, ThreadContext *tc);
-    void readString(Addr addr, uint8_t* p, int size, ThreadContext *tc);
-    void writeBlob(Addr addr, uint8_t* p, int size,
-                   ThreadContext *tc, bool is_ptr);
+    void readBlob(gem5::Addr addr, uint8_t* p, int size, gem5::ThreadContext *tc);
+    void readString(gem5::Addr addr, uint8_t* p, int size, gem5::ThreadContext *tc);
+    void writeBlob(gem5::Addr addr, uint8_t* p, int size,
+                   gem5::ThreadContext *tc, bool is_ptr);
   public:
-    GPUSyscallHelper(ThreadContext* _tc, gpusyscall_t* _call_params = NULL);
+    GPUSyscallHelper(gem5::ThreadContext* _tc, gpusyscall_t* _call_params = NULL);
     ~GPUSyscallHelper();
     void* getParam(int index, bool is_ptr = false);
     void setReturn(unsigned char* retValue, size_t size, bool is_ptr = false);
-    ThreadContext* getThreadContext() { return tc; }
-    void readBlob(Addr addr, uint8_t* p, int size) {
+    gem5::ThreadContext* getThreadContext() { return tc; }
+    void readBlob(gem5::Addr addr, uint8_t* p, int size) {
         readBlob(addr, p, size, tc);
     }
-    void readString(Addr addr, uint8_t* p, int size) {
+    void readString(gem5::Addr addr, uint8_t* p, int size) {
         readString(addr, p, size, tc);
     }
-    void writeBlob(Addr addr, uint8_t* p, int size, bool is_ptr = false) {
+    void writeBlob(gem5::Addr addr, uint8_t* p, int size, bool is_ptr = false) {
         writeBlob(addr, p, size, tc, is_ptr);
     }
 };

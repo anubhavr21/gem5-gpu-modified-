@@ -216,6 +216,9 @@ void increment_x_then_y_then_z(dim3 &i, const dim3 &bound);
 
 // Jin: child kernel information for CDP
 #include "stream_manager.h"
+namespace gem5 {
+class CudaGPU;
+}
 class stream_manager;
 struct CUstream_st;
 // extern stream_manager * g_stream_manager;
@@ -677,7 +680,7 @@ class gpgpu_t {
  protected:
   const gpgpu_functional_sim_config &m_function_model_config;
   FILE *ptx_inst_debug_file;
-
+  gem5::CudaGPU *m_gem5CudaGPU;
   class memory_space *m_global_mem;
   class memory_space *m_tex_mem;
   class memory_space *m_surf_mem;

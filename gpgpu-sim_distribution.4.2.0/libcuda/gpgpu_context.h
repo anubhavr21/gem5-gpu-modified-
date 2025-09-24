@@ -8,6 +8,11 @@
 #include "../src/gpgpusim_entrypoint.h"
 #include "cuda_api_object.h"
 
+namespace gem5 {
+class CudaGPU;
+}
+
+
 class gpgpu_context {
  public:
   gpgpu_context() {
@@ -28,6 +33,8 @@ class gpgpu_context {
     func_sim = new cuda_sim(this);
     device_runtime = new cuda_device_runtime(this);
     stats = new ptx_stats(this);
+    gem5CudaGPU = nullptr;
+    gem5_integration = false;
   }
   // global list
   symbol_table *g_global_allfiles_symbol_table;
@@ -55,6 +62,12 @@ class gpgpu_context {
   cuda_sim *func_sim;
   cuda_device_runtime *device_runtime;
   ptx_stats *stats;
+  gem5::CudaGPU *gem5CudaGPU;
+  bool gem5_integration;
+
+  void enableGem5Integration(gem5::CudaGPU *gpu);
+  bool gem5IntegrationEnabled() const { return gem5_integration; }
+  gem5::CudaGPU *getGem5CudaGPU() const { return gem5CudaGPU; }
   // member function list
   void synchronize();
   bool synchronize_check();
