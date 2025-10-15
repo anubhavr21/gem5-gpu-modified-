@@ -872,17 +872,30 @@ void
 cudaLaunch(ThreadContext *tc, gpusyscall_t *call_params)
 {
     GPUSyscallHelper helper(tc, call_params);
+
+    //this check here is to make sure that the incoming tc is the one that the GPU is already using or not 
+    // if they differ, then the gem5 migrated the CUDA process to another CPU thread.
+    // the code reads the new page-table base(check if it is the same as before or not). 
     CudaGPU::getCudaGPU(g_active_device)->checkUpdateThreadContext(tc);
 
+    //this is getting arguments from the local buffer(poulated above)
     Addr sim_hostFun = *((Addr*)helper.getParam(0, true));
 
-    CudaGPU *cudaGPU = CudaGPU::getCudaGPU(g_active_device);
+    CudaGPU *cudaGPU = CudaGPU::getCudaGPU(g_active_device);// there is a single gpu, hence g_active_device is set to 0 
+
+    //what is this simulation mode? -> Functional vs Performance ?
     char *mode = getenv("PTX_SIM_MODE_FUNC");
     if (mode)
         sscanf(mode,"%u", &g_ptx_sim_mode);
     assert(!g_cuda_launch_stack.empty());
+
+    //kernel_config stores the launch configuration provided
+    //cudaConfigureCall handles the first phase of a kernel launch. It unpacks the launch parameters from the trapped call,
+    //and pushes a new kernel_config onto g_cuda_launch_stack.
+    //Later cudaSetupArgument calls append the actual arguments to that stack entry, and cudaLaunch consumes it to issue the kernel.
     kernel_config config = g_cuda_launch_stack.back();
     struct CUstream_st *stream = config.get_stream();
+
     DPRINTF(GPUSyscalls, "gem5 GPU Syscall: cudaLaunch(tc = %p, hostFun* = %x)\n", tc, sim_hostFun);
     kernel_info_t *grid = gpgpu_cuda_ptx_sim_init_grid(config.get_args(), config.grid_dim(), config.block_dim(), cudaGPU->get_kernel((const char*)sim_hostFun));
     grid->set_inst_base_vaddr(cudaGPU->getInstBaseVaddr());

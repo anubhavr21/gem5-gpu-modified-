@@ -30,16 +30,19 @@
  */
 
 #include <cmath>
+#include <memory>
 
 #include "gpu/lsq_warp_inst_buffer.hh"
+
+namespace gem5
+{
 
 using namespace std;
 
 const string WarpInstBuffer::instructionTypeStrings[] =
         { "invalid", "load", "store", "fence", "atomic" };
 
-bool
-WarpInstBuffer::addLaneRequest(unsigned lane_id, PacketPtr pkt)
+bool WarpInstBuffer::addLaneRequest(unsigned lane_id, PacketPtr pkt)
 {
     if (curTick() != startTick) {
         // This is a request occurring later than the original to this
@@ -232,26 +235,28 @@ WarpInstBuffer::coalesce()
     }
 }
 
+
+
+//Changed the way we make a RequestPtr as defined in request.hh 
 void
 WarpInstBuffer::generateCoalescedAccesses(Addr addr, size_t size,
                                           list<unsigned> &active_lanes)
 {
     Request::Flags flags;
-    int asid = 0;
     if (bypassL1) {
-        flags.set(Request::BYPASS_L1);
+        // TODO: No direct BYPASS_L1 equivalent in modern gem5 Request API.
     }
 
     CoalescedAccess *mem_access;
     if (instructionType == LOAD_INST) {
-        RequestPtr req = new Request(asid, addr, size, flags, masterId,
-                                     pc, 0, 0);
+        RequestPtr req = std::make_shared<Request>(addr, size, flags,
+                                                   requestorId, pc, 0);
         mem_access = new CoalescedAccess(req, MemCmd::ReadReq, this,
                                          active_lanes);
         coalescedAccesses.push_back(mem_access);
     } else if (instructionType == STORE_INST) {
-        RequestPtr req = new Request(asid, addr, size, flags, masterId,
-                                     pc, 0, 0);
+        RequestPtr req = std::make_shared<Request>(addr, size, flags,
+                                                   requestorId, pc, 0);
         uint8_t *pkt_data = new uint8_t[size];
         list<unsigned>::iterator iter = active_lanes.begin();
         for (; iter != active_lanes.end(); iter++) {
@@ -293,7 +298,8 @@ WarpInstBuffer::generateCoalescedAccesses(Addr addr, size_t size,
         assert(active_lanes.size() > 0);
 
         // Set this request to be a locked read-modify-write (swap)
-        flags.set(Request::LOCKED_RMW | Request::MEM_SWAP);
+        flags.set(Request::LOCKED_RMW);
+        flags.set(Request::MEM_SWAP);
 
         // The maximum number of atomic operations that can be sent to each
         // cache subblock (i.e. (1) above)
@@ -366,8 +372,8 @@ WarpInstBuffer::generateCoalescedAccesses(Addr addr, size_t size,
             }
             atom_data[num_atoms_this_access-1]->lastAccess = true;
 
-            RequestPtr req = new Request(asid, addr, size, flags, masterId,
-                                         pc, 0, 0);
+            RequestPtr req = std::make_shared<Request>(addr, size, flags,
+                                                       requestorId, pc, 0);
             CoalescedAccess *mem_access = new CoalescedAccess(req,
                     MemCmd::SwapReq, this, lanes_this_packet, pkt_data);
             coalescedAccesses.push_back(mem_access);
@@ -377,8 +383,9 @@ WarpInstBuffer::generateCoalescedAccesses(Addr addr, size_t size,
     }
 }
 
-bool
-WarpInstBuffer::finishAccess(CoalescedAccess *mem_access)
+//Once a warp’s memory instruction has drained—finishAccess() returns true, the buffer is placed on the LSQ’s commit queue,
+//pushToCommitBuffer() clears any bookkeeping, and resetState() returns it to availableWarpInstBufs for reuse
+bool WarpInstBuffer::finishAccess(CoalescedAccess *mem_access)
 {
     // For lane in active mask, make response packet, and if read, data
     list<unsigned>* active_lanes = mem_access->getActiveLanes();
@@ -417,7 +424,6 @@ WarpInstBuffer::finishAccess(CoalescedAccess *mem_access)
                 // This assumes that the shader core moves store instructions
                 // directly to commit after dispatching them to the LSQ.
                 assert(instructionType == STORE_INST);
-                if (lane_pkt->req) delete lane_pkt->req;
                 delete lane_pkt;
                 laneRequestPkts[lane_id] = NULL;
             }
@@ -438,3 +444,5 @@ WarpInstBuffer::finishAccess(CoalescedAccess *mem_access)
     }
     return false;
 }
+
+} // namespace gem5

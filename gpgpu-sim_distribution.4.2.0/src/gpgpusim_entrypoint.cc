@@ -451,7 +451,6 @@ int cuda_sim::gpgpu_opencl_ptx_sim_main_func(kernel_info_t *grid) {
 void gpgpu_context::enableGem5Integration(gem5::CudaGPU *gpu) {
   gem5CudaGPU = gpu;
   gem5_integration = true;
-  assert(gem5CudaGPU);
 }
 
 
@@ -462,7 +461,6 @@ gpgpu_sim *gem5_ptx_sim_init_perf(stream_manager **p_stream_manager,
   //whereas gpu is performance model instance 
   gpgpu_context *ctx = GPGPU_Context();
   ctx->enableGem5Integration(cuda_gpu);
-  assert(cuda_gpu);
   if (config_path && config_path[0]) {
     sg_argv[2] = config_path; //replacing the default gpgpusim.config with config_path
   }

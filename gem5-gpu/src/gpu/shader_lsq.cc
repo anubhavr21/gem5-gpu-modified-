@@ -29,24 +29,26 @@
  *
  */
 
+#include <memory>
 #include "debug/ShaderLSQ.hh"
 #include "gpu/shader_lsq.hh"
 
 using namespace std;
 
-ShaderLSQ::ShaderLSQ(Params *p)
+//changed the constructor singnature to take const Params& 
+ShaderLSQ::ShaderLSQ(const Params &p)
     : MemObject(p), controlPort(name() + ".ctrl_port", this),
       writebackBlocked(false), cachePort(name() + ".cache_port", this),
-      warpSize(p->warp_size), maxNumWarpsPerCore(p->warp_contexts),
-      atomsPerSubline(p->atoms_per_subline),
-      flushing(false), flushingPkt(NULL), forwardFlush(p->forward_flush),
-      warpInstBufPoolSize(p->num_warp_inst_buffers), dispatchWarpInstBuf(NULL),
-      perWarpInstructionQueues(p->warp_contexts),
-      perWarpOutstandingAccesses(p->warp_contexts),
-      overallLatencyCycles(p->latency), l1TagAccessCycles(p->l1_tag_cycles),
-      tlb(p->data_tlb), sublineBytes(p->subline_bytes),
-      nextAllowedInject(Cycles(0)), injectWidth(p->inject_width),
-      mshrsFull(false), ejectWidth(p->eject_width), cacheLineAddrMaskBits(-1),
+      warpSize(p.warp_size), maxNumWarpsPerCore(p.warp_contexts),
+      atomsPerSubline(p.atoms_per_subline),
+      flushing(false), flushingPkt(nullptr), forwardFlush(p.forward_flush),
+      warpInstBufPoolSize(p.num_warp_inst_buffers), dispatchWarpInstBuf(nullptr),
+      perWarpInstructionQueues(p.warp_contexts),
+      perWarpOutstandingAccesses(p.warp_contexts),
+      overallLatencyCycles(p.latency), l1TagAccessCycles(p.l1_tag_cycles),
+      tlb(p.data_tlb), sublineBytes(p.subline_bytes),
+      nextAllowedInject(Cycles(0)), injectWidth(p.inject_width),
+      mshrsFull(false), ejectWidth(p.eject_width), cacheLineAddrMaskBits(-1),
       lastWarpInstBufferChange(0), numActiveWarpInstBuffers(0),
       dispatchInstEvent(this), injectAccessesEvent(this),
       ejectAccessesEvent(this), commitInstEvent(this)
@@ -80,7 +82,7 @@ ShaderLSQ::ShaderLSQ(Params *p)
     assert(completeCycles > Cycles(0));
 
     // Set the number of bits to mask for cache line addresses
-    cacheLineAddrMaskBits = log2(p->cache_line_size);
+    cacheLineAddrMaskBits = log2(p.cache_line_size);
 }
 
 ShaderLSQ::~ShaderLSQ()
@@ -323,7 +325,7 @@ ShaderLSQ::dispatchWarpInst()
     }
 
     // Clear the dispatch buffer
-    dispatchWarpInstBuf = NULL;
+    dispatchWarpInstBuf = nullptr;
 }
 
 void
@@ -352,7 +354,7 @@ ShaderLSQ::issueWarpInstTranslations(WarpInstBuffer *warp_inst)
         req->setExtraData((uint64_t)mem_access);
 
         WholeTranslationState *state =
-                new WholeTranslationState(req, NULL, NULL, mode);
+                new WholeTranslationState(req, nullptr, nullptr, mode);
         DataTranslation<ShaderLSQ*> *translation
                 = new DataTranslation<ShaderLSQ*>(this, state);
 
@@ -669,7 +671,7 @@ ShaderLSQ::commitWarpInst()
                     writebackBlockedCycles++;
                     return;
                 }
-                lane_request_pkts[i] = NULL;
+                lane_request_pkts[i] = nullptr;
             }
         }
     }
@@ -718,12 +720,10 @@ ShaderLSQ::processFlush()
     activeWarpInstBuffers.sample(numActiveWarpInstBuffers, since_last_change);
     lastWarpInstBufferChange = 0;
     if (forwardFlush) {
-        MasterID master_id = flushingPkt->req->masterId();
-        int asid = 0;
-        Addr addr(0);
+        RequestorID requestor_id = flushingPkt->req->requestorId();
         Request::Flags flags;
-        RequestPtr req = new Request(asid, addr, flags, master_id);
-        PacketPtr flush_pkt = new Packet(req, MemCmd::FlushAllReq);
+        auto req = std::make_shared<Request>(Addr(0), 0, flags, requestor_id);
+        PacketPtr flush_pkt = new Packet(req, MemCmd::FlushReq);
         if (!cachePort.sendTimingReq(flush_pkt)) {
             panic("Unable to forward flush to cache!\n");
         }
@@ -739,7 +739,7 @@ void ShaderLSQ::finalizeFlush()
     if (!controlPort.sendTimingResp(flushingPkt)) {
         panic("Unable to respond to flush message!\n");
     }
-    flushingPkt = NULL;
+    flushingPkt = nullptr;
     flushing = false;
     DPRINTF(ShaderLSQ, "Flush request complete\n");
 }
@@ -804,7 +804,6 @@ ShaderLSQ::regStats()
         ;
 }
 
-
-ShaderLSQ *ShaderLSQParams::create() {
-    return new ShaderLSQ(this);
+ShaderLSQ *ShaderLSQParams::create() const {
+    return new ShaderLSQ(*this);
 }

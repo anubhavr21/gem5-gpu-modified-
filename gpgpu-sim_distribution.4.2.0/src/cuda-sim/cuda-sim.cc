@@ -485,6 +485,8 @@ void gpgpu_t::memcpy_to_gpu(size_t dst_start_addr, const void *src,
         count, (unsigned long long)src, (unsigned long long)dst_start_addr);
     fflush(stdout);
   }
+
+  //assert()...............................................
   if (gpgpu_ctx->gem5IntegrationEnabled() && gpgpu_ctx->getGem5CudaGPU()) {
     gpgpu_ctx->getGem5CudaGPU()->memcpy(const_cast<void *>(src),
                                         reinterpret_cast<void *>(dst_start_addr),
@@ -515,6 +517,9 @@ void gpgpu_t::memcpy_from_gpu(void *dst, size_t src_start_addr, size_t count) {
                                         dst, count, NULL,
                                         stream_memcpy_device_to_host);
   }
+
+
+  //this is the other case when gem5 integration is not enabled 
   if (m_global_mem) {
     unsigned char *dst_data = static_cast<unsigned char *>(dst);
     for (unsigned n = 0; n < count; n++)
@@ -538,6 +543,8 @@ void gpgpu_t::memcpy_gpu_to_gpu(size_t dst, size_t src, size_t count) {
                                         reinterpret_cast<void *>(dst), count,
                                         NULL, stream_memcpy_device_to_device);
   }
+
+  //this is the other case when gem5 integration is not enabled 
   if (m_global_mem) {
     for (unsigned n = 0; n < count; n++) {
       unsigned char tmp;
@@ -560,6 +567,9 @@ void gpgpu_t::gpu_memset(size_t dst_start_addr, int c, size_t count) {
   if (gpgpu_ctx->gem5IntegrationEnabled() && gpgpu_ctx->getGem5CudaGPU()) {
     gpgpu_ctx->getGem5CudaGPU()->memset(dst_start_addr, c, count, NULL);
   }
+
+
+  //this is the other case when gem5 integration is not enabled 
   if (m_global_mem) {
     unsigned char c_value = static_cast<unsigned char>(c);
     for (unsigned n = 0; n < count; n++)

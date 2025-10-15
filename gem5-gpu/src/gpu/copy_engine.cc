@@ -26,7 +26,10 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <cstring>
 #include <iostream>
+#include <limits>
+#include <memory>
 
 #include "arch/utility.hh"
 #include "base/output.hh"
@@ -34,31 +37,72 @@
 #include "gpu/copy_engine.hh"
 #include "mem/page_table.hh"
 #include "params/GPUCopyEngine.hh"
+#include "sim/core.hh"
 #include "sim/system.hh"
 
-using namespace std;
+namespace gem5
+{
+//When we run SCons to build gem5, it scans all registered SimObjects (including your GPUCopyEngine Python class)
+//and auto-generates the corresponding params/*.hh headers under the build directory.
+// Those headers hold the Params structs 
 
-GPUCopyEngine::GPUCopyEngine(const Params *p) :
-    MemObject(p), ceExitCB(this, p->stats_filename),
-    hostPort(name() + ".hostPort", this, 0),
-    devicePort(name() + ".devicePort", this, 0), readPort(NULL),
-    writePort(NULL), tickEvent(this), masterId(p->sys->getMasterId(name())),
-    cudaGPU(p->gpu), cacheLineSize(p->cache_line_size),
-    driverDelay(p->driver_delay), hostDTB(p->host_dtb),
-    deviceDTB(p->device_dtb), readDTB(NULL), writeDTB(NULL)
+//Modern gem5 expects the Params to be passed on by reference and not pointers 
+GPUCopyEngine::GPUCopyEngine(const Params &p)
+    //due to this change, we also changed the create() function at the bottom of this file 
+    : ClockedObject(p),
+      hostPort(name() + ".hostPort", this, 0),
+      devicePort(name() + ".devicePort", this, 0),
+      readPort(nullptr),
+      writePort(nullptr),
+      tickEvent(this),
+      requestorId(p.sys->getRequestorId(this)),
+      cudaGPU(p.gpu),
+      cacheLineSize(p.cache_line_size),
+      bufferDepth(p.buffering * p.cache_line_size),
+      driverDelay(p.driver_delay),
+      hostDTB(p.host_dtb),
+      deviceDTB(p.device_dtb),
+      readDTB(nullptr),
+      writeDTB(nullptr),
+      needToRead(false),
+      needToWrite(false),
+      currentReadAddr(0),
+      currentWriteAddr(0),
+      beginAddr(0),
+      writeLeft(0),
+      writeDone(0),
+      readLeft(0),
+      readDone(0),
+      totalLength(0),
+      curData(nullptr),
+      readsDone(nullptr),
+      running(false),
+      memCpyStartTime(0),
+      memCpyLength(0)
 {
     DPRINTF(GPUCopyEngine, "Created copy engine\n");
 
-    needToRead = false;
-    needToWrite = false;
-    running = false;
 
-    registerExitCallback(&ceExitCB);
+    //We now no longer use the old Callback base, we register lamdas directly (in newer gem5's)
+    //Callback Class provides the mechanism to handle these callbacks, 
+    //allowing different components of the simulator to trigger and
+    //respond to events, such as a cache controller notifying a sequencer when a data block is available. 
+
+    //we have lifted this code from CEExitCallback::process() , we simply inlined it 
+    registerExitCallback(
+        [this, stats_filename = p.stats_filename]()
+        {
+            std::ostream *os = simout.find(stats_filename);
+            if (!os)
+                os = simout.create(stats_filename);
+            cePrintStats(*os);
+            *os << std::endl;
+        });
 
     cudaGPU->registerCopyEngine(this);
-
-    bufferDepth = p->buffering * cacheLineSize;
 }
+
+//THIS DMA ENGINE RUNS ONLY IN TIMING MODE SO ATOMIC AND FUNCTIONAL PATHS PANIC
 
 Tick GPUCopyEngine::CEPort::recvAtomic(PacketPtr pkt)
 {
@@ -71,17 +115,20 @@ void GPUCopyEngine::CEPort::recvFunctional(PacketPtr pkt)
     panic("GPUCopyEngine::CEPort::recvFunctional() not implemented!\n");
 }
 
+//recvTimingResp(PacketPtr) hands completed packets back to the engine (GPUCopyEngine::recvPacket).
 bool GPUCopyEngine::CEPort::recvTimingResp(PacketPtr pkt)
 {
     engine->recvPacket(pkt);
     return true;
 }
 
-void GPUCopyEngine::CEPort::recvReqRetry() {
+void
+GPUCopyEngine::CEPort::recvReqRetry()
+{
     assert(outstandingPkts.size());
 
     DPRINTF(GPUCopyEngine, "Got a retry...\n");
-    while (outstandingPkts.size() && sendTimingReq(outstandingPkts.front())) {
+    while (!outstandingPkts.empty() && sendTimingReq(outstandingPkts.front())) {
         DPRINTF(GPUCopyEngine, "Unblocked, sent blocked packet.\n");
         outstandingPkts.pop();
         // TODO: This should just signal the engine that the packet completed
@@ -92,6 +139,9 @@ void GPUCopyEngine::CEPort::recvReqRetry() {
     }
 }
 
+//if receiver is full then sendTiming returns false
+//in that case we need to queue the packets on our own and then retry once we receive recvReqRetry()
+//sendPacket(PacketPtr) wraps sendTimingReq, queueing the packet on failure so retries can flush it later.
 void GPUCopyEngine::CEPort::sendPacket(PacketPtr pkt) {
     if (isStalled() || !sendTimingReq(pkt)) {
         DPRINTF(GPUCopyEngine, "sendTiming failed in sendPacket(pkt->req->getVaddr()=0x%x)\n", (unsigned int)pkt->req->getVaddr());
@@ -102,8 +152,8 @@ void GPUCopyEngine::CEPort::sendPacket(PacketPtr pkt) {
 void GPUCopyEngine::finishMemcpy()
 {
     running = false;
-    readPort = writePort = NULL;
-    readDTB = writeDTB = NULL;
+    readPort = writePort = nullptr;
+    readDTB = writeDTB = nullptr;
     Tick total_time = curTick() - memCpyStartTime;
     numOperations++;
     operationTimeTicks += total_time;
@@ -112,6 +162,11 @@ void GPUCopyEngine::finishMemcpy()
     cudaGPU->finishCopyOperation();
 }
 
+//when the downstream memory hierarchy completes a request and sends the response back up the port,
+// gem5 invokes recvTimingResp; that method forwards the packet straight to the owning GPUCopyEngine::recvPacket().
+
+//When the memory response comes back after being sent down the DMA port 
+//then depending on whether it was a read or write it schedules a tick event either for reading and writing
 void GPUCopyEngine::recvPacket(PacketPtr pkt)
 {
     if (pkt->isRead()) {
@@ -153,6 +208,8 @@ void GPUCopyEngine::recvPacket(PacketPtr pkt)
             needToWrite = false;
             delete[] curData;
             delete[] readsDone;
+            curData = nullptr;
+            readsDone = nullptr;
             finishMemcpy();
         } else {
             if (!tickEvent.scheduled()) {
@@ -160,16 +217,22 @@ void GPUCopyEngine::recvPacket(PacketPtr pkt)
             }
         }
     }
-    if (pkt->req) delete pkt->req;
+
+    //Since req is now a shared pointer -> we do not need manual deletions like before 
+    //so we removed: delete pkt->req 
     delete pkt;
 }
 
 void GPUCopyEngine::tryRead()
 {
-    RequestPtr req = new Request();
+    //Request is gem5 fundamental memory-transaction descriptor 
+    //Every load/store/fetch gets wrapped in one -> it carries virtual/physical address,size,flags(cache hints,atmoics)
+    //requesterID,timestamps etc, Shared Pointer owns the object, whereas normal pointer does own the object but just addresses it 
+
+    //You can look up for this in src/mem/request.hh 
+    RequestPtr req = std::make_shared<Request>();
     Request::Flags flags;
     Addr pc = 0;
-    const int asid = 0;
     //unsigned block_size = port.peerBlockSize();
 
     if (readLeft <= 0) {
@@ -185,16 +248,23 @@ void GPUCopyEngine::tryRead()
         size = cacheLineSize;
     }
     size = readLeft > (size - 1) ? size : readLeft;
-    req->setVirt(asid, currentReadAddr, size, flags, masterId, pc);
+
+    //updated it, instead of masterID we use requestorId 
+    req->setVirt(currentReadAddr, size, flags, requestorId, pc);
 
     DPRINTF(GPUCopyEngine, "trying read addr: 0x%x, %d bytes\n", currentReadAddr, size);
 
+    //this BaseTLB and WholeTranslation state are gem5 classes 
     BaseTLB::Mode mode = BaseTLB::Read;
 
     WholeTranslationState *state =
-            new WholeTranslationState(req, NULL, NULL, mode);
+            new WholeTranslationState(req, nullptr, nullptr, mode);
     DataTranslation<GPUCopyEngine*> *translation
             = new DataTranslation<GPUCopyEngine*>(this, state);
+
+    //this is where the page table walk is done -> either the host or the device page table(encoded in readDTB)
+    //here we get the physical address and then once the translation finishes -> finishTranslation get's a callback
+    //That is GPUCopyEngine->finishTranslation(), this is where we pass the packets down to the readPort
 
     readDTB->beginTranslateTiming(req, translation, mode);
 
@@ -236,11 +306,10 @@ void GPUCopyEngine::tryWrite()
         return;
     }
 
-    RequestPtr req = new Request();
+    RequestPtr req = std::make_shared<Request>();
     Request::Flags flags;
     Addr pc = 0;
-    const int asid = 0;
-    req->setVirt(asid, currentWriteAddr, size, flags, masterId, pc);
+    req->setVirt(currentWriteAddr, size, flags, requestorId, pc);
 
     assert(	(totalLength-writeLeft +size) <= readDone);
     uint8_t *data = new uint8_t[size];
@@ -252,7 +321,7 @@ void GPUCopyEngine::tryWrite()
     BaseTLB::Mode mode = BaseTLB::Write;
 
     WholeTranslationState *state =
-            new WholeTranslationState(req, NULL, NULL, mode);
+            new WholeTranslationState(req, nullptr, nullptr, mode);
     DataTranslation<GPUCopyEngine*> *translation
             = new DataTranslation<GPUCopyEngine*>(this, state);
 
@@ -289,8 +358,14 @@ void GPUCopyEngine::tick()
     }
 }
 
+
+//this memcpy comes straight from the cudaGPU->memcpy() which get's triggered by do_operation in stream_manager
 int GPUCopyEngine::memcpy(Addr src, Addr dst, size_t length, stream_operation_type type)
 {
+    //setting up the read and write (Master)ports(of CopyEngine) as well as the translation tables to be looked for reading and writing
+    //this does not do the read operations, they are done in tryRead() above 
+    //what it does is, it schedules the the tickevent of this class, which then triggers the engine->tick()
+    //which then calls the tryRead()(which also reschedules it).  
     switch (type) {
     case stream_memcpy_host_to_device:
         readPort = &hostPort;
@@ -395,7 +470,18 @@ int GPUCopyEngine::memset(Addr dst, int value, size_t length)
     return 0;
 }
 
-void GPUCopyEngine::finishTranslation(WholeTranslationState *state)
+/*
+
+ * A Packet is used to encapsulate a transfer between two objects in
+ * the memory system (e.g., the L1 and L2 cache).  (In contrast, a
+ * single Request travels all the way from the requestor to the
+ * ultimate destination and back, possibly being conveyed by several
+ * different Packets along the way.)
+
+*/
+
+void
+GPUCopyEngine::finishTranslation(WholeTranslationState *state)
 {
     if (state->getFault() != NoFault) {
         panic("Translation encountered fault (%s) for address 0x%x", state->getFault()->name(), state->mainReq->getVaddr());
@@ -417,15 +503,17 @@ void GPUCopyEngine::finishTranslation(WholeTranslationState *state)
     delete state;
 }
 
-BaseMasterPort&
-GPUCopyEngine::getMasterPort(const std::string &if_name, PortID idx)
+
+//The old code overrode BaseMasterPort &getMasterPort() from MemObject to hand back hostPort or devicePort
+//Now since we moved to ClockedObject from the MemoryObject we use below 
+Port &GPUCopyEngine::getPort(const std::string &if_name, PortID idx)
 {
     if (if_name == "host_port")
         return hostPort;
     else if (if_name == "device_port")
         return devicePort;
     else
-        return MemObject::getMasterPort(if_name, idx);
+        return ClockedObject::getPort(if_name, idx);
 }
 
 void GPUCopyEngine::regStats() {
@@ -447,44 +535,52 @@ void GPUCopyEngine::regStats() {
         ;
 }
 
-GPUCopyEngine *GPUCopyEngineParams::create() {
-    return new GPUCopyEngine(this);
+//GPUCopyEngineParams::create() is the factory hook that every SimObject exposes.
+// During configuration, gem5 instantiates a GPUCopyEngineParams struct populated from Python,
+// then calls params.create() to build the actual C++ object
+GPUCopyEngine *GPUCopyEngineParams::create() const
+{
+    return new GPUCopyEngine(*this); 
+    // Here we changed (this to *this) to accomodate the change due refactoring of constructor signature(look at GPUCopyEngine constructor)
 }
 
-void GPUCopyEngine::cePrintStats(std::ostream& out) {
-    int memcpy_cnt = 0;
+void
+GPUCopyEngine::cePrintStats(std::ostream &out)
+{
+    out << "copy engine frequency: " << frequency() / 1e9 << " GHz\n";
+    out << "copy engine period: " << clockPeriod() << " ticks\n";
+
     Tick total_memcpy_ticks = 0;
     Tick total_memcpy_bytes = 0;
     Tick max_memcpy_ticks = 0;
-    Tick min_memcpy_ticks = ULONG_LONG_MAX;
-    vector<MemCpyStats>::iterator it;
-
-    out << "copy engine frequency: " << frequency()/(1000000000.0) << " GHz\n";
-    out << "copy engine period: " << clockPeriod() << " ticks\n";
+    Tick min_memcpy_ticks = std::numeric_limits<Tick>::max();
 
     out << "memcpy times in ticks:\n";
-    for (it = memCpyStats.begin(); it < memCpyStats.end(); it++) {
-        out << (*it).ticks << ", ";
-        memcpy_cnt++;
-        total_memcpy_ticks += (*it).ticks;
-        if ((*it).ticks < min_memcpy_ticks) min_memcpy_ticks = (*it).ticks;
-        if ((*it).ticks > max_memcpy_ticks) max_memcpy_ticks = (*it).ticks;
+
+    //there was change here on the basis of how stats are printed in gem5(functionally same)
+    for (const auto &stats : memCpyStats) {
+        out << stats.ticks << ", ";
+        total_memcpy_ticks += stats.ticks;
+        if (stats.ticks < min_memcpy_ticks)
+            min_memcpy_ticks = stats.ticks;
+        if (stats.ticks > max_memcpy_ticks)
+            max_memcpy_ticks = stats.ticks;
     }
     out << "\n";
-    Tick average_memcpy_ticks;
-    if (memcpy_cnt > 0) {
-        average_memcpy_ticks = total_memcpy_ticks / memcpy_cnt;
-    } else {
-        average_memcpy_ticks = 0;
-    }
+
+    const auto memcpy_cnt = static_cast<Tick>(memCpyStats.size());
+    const Tick average_memcpy_ticks =
+        memcpy_cnt ? total_memcpy_ticks / memcpy_cnt : 0;
 
     out << "memcpy sizes in bytes:\n";
-    for (it = memCpyStats.begin(); it < memCpyStats.end(); it++) {
-        size_t num_bytes = (*it).bytes;
-        out << num_bytes << ", ";
-        total_memcpy_bytes += num_bytes;
+    for (const auto &stats : memCpyStats) {
+        out << stats.bytes << ", ";
+        total_memcpy_bytes += stats.bytes;
     }
     out << "\n";
+
+    if (memCpyStats.empty())
+        min_memcpy_ticks = 0;
 
     out << "average ticks per memcpy = " << average_memcpy_ticks << "\n";
     out << "minimum ticks per memcpy = " << min_memcpy_ticks << "\n";
@@ -494,12 +590,4 @@ void GPUCopyEngine::cePrintStats(std::ostream& out) {
     out << "\n";
 }
 
-void GPUCopyEngine::CEExitCallback::process()
-{
-    std::ostream *os = simout.find(statsFilename);
-    if (!os) {
-        os = simout.create(statsFilename);
-    }
-    engine->cePrintStats(*os);
-    *os << std::endl;
-}
+} // namespace gem5

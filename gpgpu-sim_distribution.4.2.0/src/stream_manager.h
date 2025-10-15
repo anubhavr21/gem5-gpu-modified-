@@ -225,7 +225,7 @@ struct CUevent_st {
     m_wallclock = clk;
     m_gpu_tot_sim_cycle = cycle;
     m_done = true;
-    m_tick = tick;
+    m_tick = tick; //updating gem5 tick 
   }
   int get_uid() const { return m_uid; }
   unsigned num_updates() const { return m_updates; }
@@ -233,6 +233,8 @@ struct CUevent_st {
   time_t clock() const { return m_wallclock; }
   void issue() { m_issued++; }
   unsigned int num_issued() const { return m_issued; }
+
+  //added these for integration purposes 
   StreamTick tick() const { return m_tick; }
   void setNeedsUnblock(bool unblock) { m_needs_unblock = unblock; }
   bool needsUnblock() const { return m_needs_unblock; }
@@ -240,6 +242,8 @@ struct CUevent_st {
     m_needs_unblock = false;
     m_done = false;
   }
+
+
 
  private:
   int m_uid;
@@ -249,7 +253,7 @@ struct CUevent_st {
   unsigned int m_issued;
   time_t m_wallclock;
   double m_gpu_tot_sim_cycle;
-  StreamTick m_tick;
+  StreamTick m_tick; //This tells the current gem5 tick 
   bool m_needs_unblock;
 
   static int m_next_event_uid;

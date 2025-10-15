@@ -35,6 +35,16 @@
 #include "gpu/atomic_operations.hh"
 #include "mem/packet.hh"
 
+namespace gem5 {
+/*
+In CUDA-style SIMT machine, a lane is one of the 32 scalar threads that form a warp. 
+All lanes in a warp fetch the same instruction, but each lane has its own register state,program counter and it's own memory address/data value 
+The warp LSQ tracks one PacketPts per lane(look below) so that it can collect every thread's load/store request
+coalesce those lane requests into a single cache access(CoalescedAccess) and later return data to the correct thread 
+once the response comes back 
+*/
+
+
 /**
  * The WarpInstBuffer class represents a hardware buffer to hold a warp
  * instruction that is in-flight in a GPU load-store queue. It tracks the
@@ -79,15 +89,14 @@ class WarpInstBuffer {
     Tick startTick;
     Tick firstCycleTick;
     Tick completeCycleTick;
-    MasterID masterId;
+    RequestorID requestorId;
     // An array to hold warp instruction requests per lane (thread) while
     // they are coalesced and access the caches
     PacketPtr* laneRequestPkts;
     Addr pc;
-    // Whether to bypass the L1 cache
-    // NOTE: If implementing coherence scopes, this will need to be changed to
-    // hold scoping information that can be translated down to cache mechanism
-    // like bypassing the L1.
+    // Whether to bypass the L1 cache.
+    // NOTE: Modern gem5 no longer exposes isBypassL1() on Request; we keep
+    // this placeholder for future compatibility work.
     bool bypassL1;
 
     // Coalesce requests into cache accesses
@@ -126,6 +135,12 @@ class WarpInstBuffer {
     // interface for translation. It is descendant from Packet, so it can be
     // sent directly to the caches using the standard ports interface.
     class CoalescedAccess : public Packet, public Packet::SenderState {
+      /*
+      Sender State allows the Sender(from where the request originated) to remember the context when the request was generated 
+      when a TLB completes translation or a cache sends the response, gem5 looks up the sender state and hands it back to the LSQ.
+      Because the sender state is the original CoalescedAccess, the LSQ instantly knows which warp instruction it belongs to,
+      which lanes were involved, etc.,without building an extra side table.
+      */
       private:
         // The warp instruction that generated this access
         WarpInstBuffer *warpInst;
@@ -144,7 +159,6 @@ class WarpInstBuffer {
         {
             assert(activeLanes.empty());
             if (pktData) delete [] pktData;
-            if (req) delete req;
         }
 
         WarpInstBuffer *getWarpBuffer() { return warpInst; }
@@ -187,6 +201,7 @@ class WarpInstBuffer {
           atomsPerSubline(atoms_per_subline), state(EMPTY),
           instructionType(INVALID)
     {
+        //per-lane request get added to this raw array of PacketPtrs 
         laneRequestPkts = new PacketPtr[laneCount];
         for (int i = 0; i < laneCount; i++) {
             laneRequestPkts[i] = NULL;
@@ -205,6 +220,9 @@ class WarpInstBuffer {
     }
 
     int getWarpId() { return warpId; }
+
+    //The Shader LSQ keeps a pool of WarpInstBuffer objects—think of them as slots. When a warp issues a new memory instruction,
+    //the LSQ pops one of the free buffers from that pool and calls initializeInstBuffer() on it so the buffer starts tracking that instruction
     void initializeInstBuffer(PacketPtr pkt)
     {
         assert(state == EMPTY);
@@ -228,8 +246,10 @@ class WarpInstBuffer {
         warpId = pkt->req->threadId();
         requestDataSize = pkt->getSize();
         pc = pkt->req->getPC();
-        masterId = pkt->req->masterId();
-        bypassL1 = pkt->req->isBypassL1();
+        requestorId = pkt->req->requestorId();
+        // TODO: Request::isBypassL1() no longer exists in modern gem5; default
+        // to not bypassing until a replacement hint is identified.
+        bypassL1 = false;
     }
     void startFence() {
         assert(state == DISPATCHING);
@@ -296,6 +316,8 @@ class WarpInstBuffer {
     // When a memory access is complete, update the lane requests accordingly
     // and signal to the caller whether the warp instruction is complete
     bool finishAccess(CoalescedAccess *mem_access);
+
+    //this is called by LSQ when finishAccess returns true,clearing all internal lists/arrays
     void resetState()
     {
         assert(state == COALESCED || state == FENCE_COMPLETE);
@@ -308,5 +330,9 @@ class WarpInstBuffer {
         bypassL1 = false;
     }
 };
+
+} // namespace gem5
+
+using gem5::WarpInstBuffer;
 
 #endif

@@ -134,38 +134,32 @@ bool stream_operation::do_operation(gpgpu_sim *gpu) {
   if (g_debug_execution >= 3)
     printf("GPGPU-Sim API: stream %u performing ", m_stream->get_uid());
 
-  m_stream->setThreadContext(m_thread_ctx);
+  m_stream->setThreadContext(m_thread_ctx);//setting the thread context for the stream 
 
-  switch (m_type) {
+  switch (m_type) { 
     case stream_memcpy_host_to_device:
       if (g_debug_execution >= 3) printf("memcpy host-to-device\n");
-      cuda_gpu->memcpy((void *)m_host_address_src,
-                       (void *)m_device_address_dst, m_cnt, m_stream, m_type);
+      cuda_gpu->memcpy((void *)m_host_address_src,(void *)m_device_address_dst, m_cnt, m_stream, m_type);
       break;
     case stream_memcpy_device_to_host:
       if (g_debug_execution >= 3) printf("memcpy device-to-host\n");
-      cuda_gpu->memcpy((void *)m_device_address_src, m_host_address_dst, m_cnt,
-                       m_stream, m_type);
+      cuda_gpu->memcpy((void *)m_device_address_src, m_host_address_dst, m_cnt,m_stream, m_type);
       break;
     case stream_memcpy_device_to_device:
       if (g_debug_execution >= 3) printf("memcpy device-to-device\n");
-      cuda_gpu->memcpy((void *)m_device_address_src,
-                       (void *)m_device_address_dst, m_cnt, m_stream, m_type);
+      cuda_gpu->memcpy((void *)m_device_address_src,(void *)m_device_address_dst, m_cnt, m_stream, m_type);
       break;
     case stream_memcpy_to_symbol:
       if (g_debug_execution >= 3) printf("memcpy to symbol\n");
-      cuda_gpu->memcpy_to_symbol(m_symbol, m_host_address_src, m_cnt, m_offset,
-                                 m_stream);
+      cuda_gpu->memcpy_to_symbol(m_symbol, m_host_address_src, m_cnt, m_offset,m_stream);
       break;
     case stream_memcpy_from_symbol:
       if (g_debug_execution >= 3) printf("memcpy from symbol\n");
-      cuda_gpu->memcpy_from_symbol(m_host_address_dst, m_symbol, m_cnt,
-                                   m_offset, m_stream);
+      cuda_gpu->memcpy_from_symbol(m_host_address_dst, m_symbol, m_cnt,m_offset, m_stream);
       break;
     case stream_memset:
       if (g_debug_execution >= 3) printf("memset\n");
-      cuda_gpu->memset((gem5::Addr)m_device_address_dst, m_write_value, m_cnt,
-                       m_stream);
+      cuda_gpu->memset((gem5::Addr)m_device_address_dst, m_write_value, m_cnt,m_stream);
       break;
     case stream_kernel_launch:
       if (m_sim_mode) {  // Functional Sim
@@ -203,8 +197,7 @@ bool stream_operation::do_operation(gpgpu_sim *gpu) {
     case stream_event: {
       printf("event update\n");
       time_t wallclock = time((time_t *)NULL);
-      m_event->update(gpu->gpu_tot_sim_cycle, wallclock,
-                      cuda_gpu->getCurTick());
+      m_event->update(gpu->gpu_tot_sim_cycle, wallclock,cuda_gpu->getCurTick());
       if (m_event->needsUnblock()) {
         cuda_gpu->unblockThread(nullptr);
         m_event->reset();

@@ -247,7 +247,7 @@ class ShaderLSQ : public MemObject
 
   public:
 
-    ShaderLSQ(Params *params);
+    ShaderLSQ(const Params &params);
     ~ShaderLSQ();
 
     // Required for implementing MemObject
@@ -303,19 +303,19 @@ class ShaderLSQ : public MemObject
     EventWrapper<ShaderLSQ, &ShaderLSQ::commitWarpInst> commitInstEvent;
 
     // Stats
-    Stats::Histogram activeWarpInstBuffers;
-    Stats::Average accessesOutstandingToCache;
-    Stats::Scalar writebackBlockedCycles;
-    Stats::Scalar mshrHitQueued;
-    Stats::Scalar mshrsFullCycles;
-    Stats::Scalar mshrsFullCount;
+    statistics::Histogram activeWarpInstBuffers;
+    statistics::Average accessesOutstandingToCache;
+    statistics::Scalar writebackBlockedCycles;
+    statistics::Scalar mshrHitQueued;
+    statistics::Scalar mshrsFullCycles;
+    statistics::Scalar mshrsFullCount;
 
-    Stats::Histogram warpCoalescedAccesses;
-    Stats::Histogram warpLatencyRead;
-    Stats::Histogram warpLatencyWrite;
-    Stats::Histogram warpLatencyFence;
-    Stats::Histogram warpLatencyAtomic;
-    Stats::Histogram tlbMissLatency;
+    statistics::Histogram warpCoalescedAccesses;
+    statistics::Histogram warpLatencyRead;
+    statistics::Histogram warpLatencyWrite;
+    statistics::Histogram warpLatencyFence;
+    statistics::Histogram warpLatencyAtomic;
+    statistics::Histogram tlbMissLatency;
     void regStats();
 
 };

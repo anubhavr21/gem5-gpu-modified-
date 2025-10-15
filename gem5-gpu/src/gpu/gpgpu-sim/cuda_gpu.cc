@@ -325,8 +325,10 @@ void CudaGPU::streamTick() {
     // launch operation on device if one is pending and can be run
     stream_operation op = streamManager->front();
     op.do_operation(theGPU);
+    //in case of kernel launch -> do_operation() calls CudaGPU::beginRunning()
 
     if (streamManager->ready()) {
+        //asking gem5 to schedule this TickEvent 
         schedule(streamTickEvent, curTick() + streamDelay);
         streamScheduled = true;
     }
@@ -364,6 +366,7 @@ void CudaGPU::beginRunning(Tick stream_queued_time, struct CUstream_st *_stream)
         delay = (stream_queued_time + launchDelay) - curTick();
     }
 
+    //beginRunning() schedules a cycle of GPGPU-sim components 
     coresWrapper.scheduleEvent(delay);
     icntWrapper.scheduleEvent(delay);
     l2Wrapper.scheduleEvent(delay);

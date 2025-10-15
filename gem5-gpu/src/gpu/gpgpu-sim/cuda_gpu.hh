@@ -112,6 +112,10 @@ class GPGPUSimComponentWrapper : public ClockedObject
 
   protected:
 
+// componentCycleStartEvent is a schedulable event(turned into an event by EventWrapper look below) that,
+// when triggered, invokes the wrapper’s componentCycleStart method -> which calls the cycle function for the respective object
+// for example for all of the shader cores the gpgpu_sim::core_cycle_start() performs the beginning_of_the_cycle work 
+// Gem5 uses it to kick off the start-of-cycle 
     void componentCycleStart() {
         assert(startCycleFunction);
 
@@ -119,6 +123,8 @@ class GPGPUSimComponentWrapper : public ClockedObject
             (theGPU->*startCycleFunction)();
         }
 
+//componentCycleStartEvent keeps rescheduling itself
+// every GPU clock while the GPGPU-Sim device still has work(until kernel's running or memory partitions are busy)
         if (theGPU->active()) {
             // Reschedule the start cycle event
             schedule(componentCycleStartEvent, nextCycle());
